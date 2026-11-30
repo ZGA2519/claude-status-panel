@@ -188,10 +188,25 @@ test('the Fornix tab says when no fornix server is set up, and lists one once it
   on('fs.read', () => ({ deny: 'ENOENT: no such file' }))
   on('mcp.call', ($, e) => ({ deny: `No MCP server named "${e.server}"` }))
   on('tool.call', () => ({ result: {}, text: '[]' }))
+  const runs: string[][] = []
+  on('process.run', ($, e) => {
+    runs.push([...e.argv])
+    return { value: { exitCode: 1, stdout: '', stderr: 'sh: uvx: not found' } } as never
+  })
+  on('env.get', () => ({ value: '/home/u' }))
+  const toasts: string[] = []
+  on('ui.toast', ($, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
   const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
   await ui.press({ key: 'tab-fornix' })
   await ui.press({ key: 'fornix-refresh' })
   expect(await ui.find({ type: 'Text', text: /No fornix server in this folder/ })).toBeDefined()
+
+  await ui.press({ key: 'fornix-init' })
+  expect(runs).toEqual([['sh', '-c', 'cd "$1" && uvx fornix setup -y', 'sh', '/p']])
+  expect(toasts.at(-1)).toBe('Could not set up fornix: sh: uvx: not found')
 
   const tools = $.tool as unknown as { call: (input: object) => Promise<unknown> }
   await tools.call({ tool: 'mcp__fornix-pmo__select', query: '' })

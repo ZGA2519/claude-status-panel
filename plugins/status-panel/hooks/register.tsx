@@ -147,6 +147,27 @@ async function setSync($: EngineInterface, sv: FornixServer, mode: SyncMode): Pr
   )
 }
 
+/** Set fornix up in the working directory (`uvx fornix setup -y`), then re-read .mcp.json. */
+let isIniting = false
+async function initFornix($: EngineInterface): Promise<void> {
+  if (isIniting) return
+  isIniting = true
+  try {
+    const [cwd, home] = await Promise.all([$.session.cwd(), $.env.get('HOME')])
+    // ponytail: uv's usual install spots; a uvx elsewhere needs PATH set where Claude Code starts
+    const env = { HOME: home ?? '', PATH: `${home}/.local/bin:${home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` }
+    void $.ui.toast('Setting up fornix…')
+    const r = await $.process
+      .run(['sh', '-c', 'cd "$1" && uvx fornix setup -y', 'sh', cwd], { env, timeoutMs: 300_000 })
+      .catch(err => ({ exitCode: 1, stdout: '', stderr: errText(err) }))
+    if (r.exitCode !== 0) return void $.ui.toast(`Could not set up fornix: ${r.stderr.trim().split('\n').pop() || `exited ${r.exitCode}`}`)
+    void $.ui.toast('fornix is set up: restart Claude Code and approve its MCP server')
+    await checkFornix($)
+  } finally {
+    isIniting = false
+  }
+}
+
 async function readAccount($: EngineInterface): Promise<void> {
   const at = await $.clock.now()
   // it prints its JSON whether or not it exits 0 (signed out exits 1)
@@ -867,11 +888,12 @@ export const register: Register = on => {
           </Button>
         </Box>
         {servers.length === 0 && (
-          <Box borderStyle="round" borderDimColor paddingX={1}>
+          <Box flexDirection="column" gap={1} borderStyle="round" borderDimColor paddingX={1}>
             <Text dimColor italic>
-              No fornix server in this folder's .mcp.json. Set one up with uvx fornix setup -y (or .fornix/setup.sh --set-root for a folder over
+              No fornix server in this folder's .mcp.json. Init fornix runs uvx fornix setup -y here (or .fornix/setup.sh --set-root for a folder over
               several repos), restart and approve it.
             </Text>
+            <Button key="fornix-init" label="Init fornix" variant="primary" onPress={() => initFornix($)} />
           </Box>
         )}
         {servers.map(serverCard)}
