@@ -207,6 +207,8 @@ test('the Fornix tab says when no fornix server is set up, and lists one once it
   await ui.press({ key: 'fornix-init' })
   expect(runs).toEqual([['sh', '-c', 'cd "$1" && uvx fornix setup -y', 'sh', '/p']])
   expect(toasts.at(-1)).toBe('Could not set up fornix: sh: uvx: not found')
+  await ui.press({ key: 'fornix-set-root' })
+  expect(runs.at(-1)).toEqual(['sh', '-c', 'cd "$1" && .fornix/setup.sh --set-root', 'sh', '/p'])
 
   const tools = $.tool as unknown as { call: (input: object) => Promise<unknown> }
   await tools.call({ tool: 'mcp__fornix-pmo__select', query: '' })
