@@ -617,8 +617,9 @@ export const register: Register = on => {
       read($, query),
       read($, draft),
     ])
-    const stored = (await read($, tab)) as string // 'status' from before the four tabs means Activity; the Agents tab is gone
-    const view: Tab = stored === 'status' ? 'activity' : stored === 'agents' ? 'summary' : (stored as Tab)
+    // older tabs: 'status' was Activity; Agents is gone; Statistics now sits under the summary
+    const stored = (await read($, tab)) as string
+    const view: Tab = stored === 'status' ? 'activity' : stored === 'agents' || stored === 'stats' ? 'summary' : (stored as Tab)
     const sm = await read($, summary)
     const servers = await read($, fornix)
     const found = await read($, fornixSearch)
@@ -784,7 +785,6 @@ export const register: Register = on => {
     const tabBar = (
       <Box flexDirection="row" gap={1} flexWrap="wrap">
         {tabButton('summary', 'Summary')}
-        {tabButton('stats', 'Statistics')}
         {tabButton('activity', 'Activity')}
         {tabButton('fornix', servers.some(sv => sv.state === 'down') ? 'Fornix ✕' : servers.length > 1 ? `Fornix (${servers.length})` : 'Fornix')}
         {tabButton('history', 'History')}
@@ -1105,6 +1105,7 @@ export const register: Register = on => {
           </Box>
         )}
         {sm.error && <Text color="error">Could not update the summary: {sm.error}</Text>}
+        {statsView}
       </Box>
     )
 
@@ -1595,7 +1596,7 @@ export const register: Register = on => {
 
         {tabBar}
 
-        {view === 'fornix' ? fornixView : view === 'stats' ? statsView : view === 'activity' ? activityView : view === 'history' ? historyView : view === 'snippets' ? snippetsView : summaryView}
+        {view === 'fornix' ? fornixView : view === 'activity' ? activityView : view === 'history' ? historyView : view === 'snippets' ? snippetsView : summaryView}
       </Box>
     )
   })

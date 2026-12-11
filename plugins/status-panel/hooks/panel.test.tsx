@@ -267,6 +267,10 @@ test('the Summary tab shows a short session summary written by a small model', a
 
   const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
   expect(await ui.find({ type: 'Text', text: /appears here after each prompt/ })).toBeDefined()
+  // the statistics sit under the summary, in the same tab
+  expect(await ui.find({ type: 'Button', key: 'tab-stats' })).toBeUndefined()
+  for (const key of ['stats-read', 'stats-written', 'stats-tools']) expect(await ui.find({ type: 'Button', key })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'SESSION' })).toBeDefined()
   await ui.press({ key: 'summary-refresh' })
   expect((await ui.findAll({ type: 'Markdown' })).some(m => String(m.props.text).includes('Built a status panel'))).toBe(true)
   expect(asked).toContain('Latest prompt (#1): add tabs')
@@ -341,7 +345,7 @@ test('the pane lists calls newest first with diffs and readable output', async (
     expect(await ui.find({ type: 'Text', text: '−1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /DONE/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'CHANGES' })).toBeUndefined() // statistics have their own tab
-    await ui.press({ key: 'tab-stats' })
+    await ui.press({ key: 'tab-summary' })
     expect(await ui.find({ type: 'Button', key: 'stats-written' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'SESSION' })).toBeDefined()
     // no card repeats another: lines changed sit on FILES WRITTEN, tool use on TOOL CALLS
@@ -402,7 +406,7 @@ test('the statistics tiles open what was read, written and called, and how often
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ plugin: 'status-panel', surface, ...PANE })
-    await ui.press({ key: 'tab-stats' })
+    await ui.press({ key: 'tab-summary' })
     expect(await ui.find({ type: 'Text', text: /^src\/a\.ts$/ })).toBeUndefined() // closed until pressed
     expect(await ui.find({ type: 'Text', text: 'Slowest' })).toBeDefined() // the longest calls, each with its file or command
     await ui.press({ key: 'stats-read' })
@@ -587,7 +591,7 @@ test('Failed opens Activity on the failed calls; a long turn notifies; Copy repo
   expect(notes.length).toBe(1) // an interrupt: its person is already here
 
   const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
-  await ui.press({ key: 'tab-stats' })
+  await ui.press({ key: 'tab-summary' })
   await ui.press({ key: 'stats-failed' })
   const rows = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('toggle-'))
   expect(rows.length).toBe(1) // across both prompts, only the failed call
