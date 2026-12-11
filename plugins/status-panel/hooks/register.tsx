@@ -617,9 +617,10 @@ export const register: Register = on => {
       read($, query),
       read($, draft),
     ])
-    // older tabs: 'status' was Activity; Agents is gone; Statistics now sits under the summary
+    // older tabs: 'status' was Activity; Agents is gone; Statistics sits under the summary, Snippets beside History
     const stored = (await read($, tab)) as string
-    const view: Tab = stored === 'status' ? 'activity' : stored === 'agents' || stored === 'stats' ? 'summary' : (stored as Tab)
+    const view: Tab =
+      stored === 'status' ? 'activity' : stored === 'agents' || stored === 'stats' ? 'summary' : stored === 'snippets' ? 'history' : (stored as Tab)
     const sm = await read($, summary)
     const servers = await read($, fornix)
     const found = await read($, fornixSearch)
@@ -770,8 +771,8 @@ export const register: Register = on => {
       list.length === 0 ? "Waiting for the agent's first tool call…" : shown.length === 0 ? `No tasks match “${q.trim()}”.` : ''
 
     const setTab = async (t: Tab) => {
-      if (t === 'snippets') await editSnippets($)
       if (t === 'history') {
+        await editSnippets($)
         // the stored list: sessions in other windows save to it too
         const saved = await $.store.get('history')
         await update($, history, () => (Array.isArray(saved) ? (saved as HistoryEntry[]) : []))
@@ -787,8 +788,7 @@ export const register: Register = on => {
         {tabButton('summary', 'Summary')}
         {tabButton('activity', 'Activity')}
         {tabButton('fornix', servers.some(sv => sv.state === 'down') ? 'Fornix ✕' : servers.length > 1 ? `Fornix (${servers.length})` : 'Fornix')}
-        {tabButton('history', 'History')}
-        {tabButton('snippets', snips.length ? `Snippets (${snips.length})` : 'Snippets')}
+        {tabButton('history', 'History & Snippets')}
       </Box>
     )
 
@@ -1322,7 +1322,7 @@ export const register: Register = on => {
     )
 
     const pastHere = past.filter(x => x.cwd === cwd && x.id !== sessionId)
-    const historyView = (
+    const pastView = (
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="row" gap={1} alignItems="center">
           {icon('summary')}
@@ -1368,6 +1368,14 @@ export const register: Register = on => {
             </Box>
           )
         })}
+      </Box>
+    )
+
+    // what this folder keeps: the prompts saved to reuse, then the sessions before this one
+    const historyView = (
+      <Box flexDirection="column" gap={2}>
+        {snippetsView}
+        {pastView}
       </Box>
     )
 
@@ -1596,7 +1604,7 @@ export const register: Register = on => {
 
         {tabBar}
 
-        {view === 'fornix' ? fornixView : view === 'activity' ? activityView : view === 'history' ? historyView : view === 'snippets' ? snippetsView : summaryView}
+        {view === 'fornix' ? fornixView : view === 'activity' ? activityView : view === 'history' ? historyView : summaryView}
       </Box>
     )
   })

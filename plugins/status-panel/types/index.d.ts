@@ -146,7 +146,7 @@ export type Account = {
   checkedAt: number
 }
 
-export type Tab = 'summary' | 'activity' | 'fornix' | 'history' | 'snippets'
+export type Tab = 'summary' | 'activity' | 'fornix' | 'history'
 
 declare module 'claude-code' {
   interface PluginState {

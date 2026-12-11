@@ -1,6 +1,6 @@
 {
   "name": "status-panel",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "description": "Side panel: session summary, statistics, activity with diffs, fornix memory, and a dancing mascot",
   "types": "./types/index.d.ts",
   "author": {

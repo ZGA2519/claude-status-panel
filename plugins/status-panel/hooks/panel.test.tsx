@@ -840,7 +840,7 @@ test('Snippets saves what the prompt box holds, per folder, and puts a saved one
     return { value: undefined }
   })
   const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
-  await ui.press({ key: 'tab-snippets' })
+  await ui.press({ key: 'tab-history' }) // snippets share the tab with History
   expect(await ui.find({ type: 'Text', text: /0 saved for this folder/ })).toBeDefined()
   await ui.press({ key: 'snippet-save' })
   expect(toasts.at(-1)).toMatch(/Type the prompt in the prompt box first/)
@@ -851,7 +851,8 @@ test('Snippets saves what the prompt box holds, per folder, and puts a saved one
   await ui.press({ key: 'snippet-save' })
   expect(store.get('snippets:/w')).toEqual(['review the diff', 'run the tests and fix what fails\nthen summarize']) // newest first, trimmed
   expect(await ui.find({ type: 'Text', text: '+1 line' })).toBeDefined()
-  expect(await ui.find({ type: 'Button', key: 'tab-snippets' })).toMatchObject({ props: { label: 'Snippets (2)' } })
+  expect(await ui.find({ type: 'Button', key: 'tab-snippets' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'HISTORY' })).toBeDefined() // the earlier sessions follow the snippets
 
   await ui.press({ key: 'snippet-use-1' })
   expect(filled).toEqual(['run the tests and fix what fails\nthen summarize'])
