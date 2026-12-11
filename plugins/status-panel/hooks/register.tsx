@@ -323,7 +323,7 @@ async function runGit($: EngineInterface, args: string[], stdin?: string): Promi
   await update($, gitOut, () => ({ cmd, text: '', isOk: true, isRunning: true }))
   // no terminal to ask for a password in: a push or pull that needs one fails rather than hangs
   const r = await $.process
-    .run(['git', ...args], { stdin, timeoutMs: 120_000, env: { GIT_TERMINAL_PROMPT: '0' } })
+    .run(['git', ...args], { stdin, timeoutMs: 600_000, env: { GIT_TERMINAL_PROMPT: '0' } })
     .catch(err => ({ exitCode: 1, stdout: '', stderr: errText(err) }))
   const text = clip([r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n'))
   await update($, gitOut, () => ({ cmd, text, isOk: r.exitCode === 0, isRunning: false }))
@@ -1673,8 +1673,40 @@ export const register: Register = on => {
         </Box>
       )
     }
+    const outView = out && (
+      <Box key="git-output" flexDirection="column">
+        <Box flexDirection="row" gap={1} alignItems="center">
+          <Text color={out.isRunning ? 'suggestion' : out.isOk ? 'success' : 'error'} wrap="truncate-end">
+            {out.isRunning ? '…' : out.isOk ? '✓' : '✕'} {out.cmd}
+          </Text>
+          <Box flexGrow={1} />
+          <Button key="git-output-close" plain onPress={() => update($, gitOut, () => null)}>
+            <Text dimColor>✕</Text>
+          </Button>
+        </Box>
+        {out.text !== '' && <Code source={out.text} />}
+      </Box>
+    )
+    // no repo here: start one, or clone one into the folder while it is still empty (Finder's .DS_Store aside)
+    const entries = view === 'git' && !repo ? await $.fs.list().catch(() => undefined) : undefined
+    const isEmptyDir = entries?.every(x => x.name === '.DS_Store') ?? false
     const gitView = !repo ? (
-      <Text dimColor>{cwd} is not in a git repository.</Text>
+      <Box flexDirection="column" gap={1}>
+        <Text dimColor>{home} is not in a git repository.</Text>
+        <Box flexDirection="row" gap={1}>
+          <Button key="git-init" label="⎇ Init git here" variant="primary" onPress={() => runGit($, ['init'])} />
+        </Box>
+        {isEmptyDir &&
+          Input && (
+            <Input
+              key="git-clone"
+              placeholder="Or clone a repository into this empty folder: its URL, then Enter"
+              submitLabel="clone"
+              onSubmit={v => v.trim() !== '' && runGit($, ['clone', '--', v.trim(), '.'])}
+            />
+          )}
+        {outView}
+      </Box>
     ) : (
       <Box flexDirection="column" gap={1}>
         <Box key="git-head" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
@@ -1694,20 +1726,7 @@ export const register: Register = on => {
           />
           <Button key="git-tab-refresh" label="↻" onPress={() => Promise.all([checkGit($), loadGitMore($)])} />
         </Box>
-        {out && (
-          <Box key="git-output" flexDirection="column">
-            <Box flexDirection="row" gap={1} alignItems="center">
-              <Text color={out.isRunning ? 'suggestion' : out.isOk ? 'success' : 'error'} wrap="truncate-end">
-                {out.isRunning ? '…' : out.isOk ? '✓' : '✕'} {out.cmd}
-              </Text>
-              <Box flexGrow={1} />
-              <Button key="git-output-close" plain onPress={() => update($, gitOut, () => null)}>
-                <Text dimColor>✕</Text>
-              </Button>
-            </Box>
-            {out.text !== '' && <Code source={out.text} />}
-          </Box>
-        )}
+        {outView}
         {gitCard(
           'git-changes',
           repo.files.length ? `CHANGES · ${stagedN} staged of ${repo.files.length}` : 'CHANGES',

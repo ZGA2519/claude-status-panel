@@ -879,6 +879,38 @@ test('the Git tab stages, commits with a drafted message, pushes, stashes and sw
   await cli.unmount()
 })
 
+test('outside a repo the Git tab inits one, or clones one into an empty folder', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('fs.read', () => ({ deny: 'ENOENT' }))
+  let entries = [{ name: '.DS_Store', kind: 'file', size: 6, mtimeMs: 0, isLink: false }]
+  on('fs.list', () => ({ value: entries }) as never)
+  let isRepo = false
+  const runs: string[] = []
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'status') return { value: isRepo ? { exitCode: 0, stdout: '## main\n', stderr: '' } : { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository' } } as never
+    if (e.argv[1] === 'clone' || e.argv[1] === 'init') runs.push(e.argv.slice(1).join(' '))
+    return { value: { exitCode: 0, stdout: '', stderr: e.argv[1] === 'clone' ? "Cloning into '.'..." : '' } } as never
+  })
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'tab-git' })
+  expect(await ui.find({ type: 'Text', text: /is not in a git repository/ })).toBeDefined()
+  await ui.input({ key: 'git-clone', text: ' git@github.com:o/r.git ' })
+  expect(runs).toEqual(['clone -- git@github.com:o/r.git .'])
+  expect((await ui.find({ type: 'Box', key: 'git-output' }))?.text).toMatch(/✓ git clone.*Cloning into/s)
+
+  entries = [...entries, { name: 'notes.md', kind: 'file', size: 9, mtimeMs: 0, isLink: false }]
+  await ui.press({ key: 'git-output-close' })
+  expect(await ui.find({ type: 'Input', key: 'git-clone' })).toBeUndefined() // a folder with files gets no clone
+  isRepo = true
+  await ui.press({ key: 'git-init' })
+  expect(runs.at(-1)).toBe('init')
+  expect((await ui.find({ type: 'Box', key: 'git-head' }))?.text).toMatch(/⎇ main/)
+  await ui.unmount()
+})
+
 test('Snippets saves what the prompt box holds, per folder, and puts a saved one back in the box', async ($, on) => {
   mock.clock(on)
   on('session.cwd', () => ({ value: '/w' }))
