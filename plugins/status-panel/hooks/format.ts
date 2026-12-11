@@ -1,4 +1,4 @@
-import type { Account, Call, FornixServer, GitStatus, Prompt, Section, SessionSummary, Stats, Usage } from '../types'
+import type { Account, Call, FornixServer, GitStatus, HistoryEntry, Prompt, Section, SessionSummary, Stats, Usage } from '../types'
 
 // ponytail: per-section caps keep $.state small; raise if a panel needs more
 const MAX_LINES = 150
@@ -165,7 +165,8 @@ export function fmtDur(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
   const m = Math.floor(ms / 60_000)
-  return m < 60 ? `${m}m ${Math.floor((ms % 60_000) / 1000)}s` : `${Math.floor(m / 60)}h ${m % 60}m`
+  const h = Math.floor(m / 60)
+  return m < 60 ? `${m}m ${Math.floor((ms % 60_000) / 1000)}s` : h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`
 }
 
 const one = (n: number) => n.toFixed(1).replace(/\.0$/, '')
@@ -181,6 +182,41 @@ export function gitStatusOf(stdout: string): GitStatus {
     ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0),
     behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0),
     files: rest.filter(l => l.length > 3).map(l => ({ code: l.slice(0, 2), path: l.slice(3) })),
+  }
+}
+
+/** A porcelain path as a file path: a rename's new name, C-style quotes dropped. */
+export const gitPath = (path: string) => (path.split(' -> ').pop() ?? path).replace(/^"(.*)"$/, '$1')
+
+/** `git diff` output from its first hunk on, the file headers dropped; '' when it has no hunk. */
+export const diffBody = (out: string) => {
+  const at = out.indexOf('\n@@')
+  return clip(out.startsWith('@@') ? out : at < 0 ? '' : out.slice(at + 1)).replace(/\n$/, '')
+}
+
+/** A new, untracked file's text as a diff that adds every line. */
+export const untrackedDiff = (text: string) => {
+  const added = lines(text).map(l => `+${l}`)
+  return patchToDiff([{ oldStart: 0, oldLines: 0, newStart: 1, newLines: added.length, lines: added }])
+}
+
+/** What the History tab keeps of a session: counts and its summary, without the tool calls. */
+export function historyEntryOf(s: { id: string; cwd: string; prompts: Prompt[]; summary: SessionSummary; stats: Stats; now: number }): HistoryEntry {
+  const st = s.stats
+  return {
+    id: s.id,
+    cwd: s.cwd,
+    startedAt: st.startedAt || s.now,
+    updatedAt: s.now,
+    prompts: s.prompts.at(-1)?.n ?? 0,
+    firstPrompt: (s.prompts[0]?.text ?? '').split('\n')[0]?.slice(0, 120) ?? '',
+    headline: (s.summary.text.split('\n')[0] ?? '').replace(/[*_#`]/g, '').trim(),
+    summary: s.summary.text,
+    calls: st.calls,
+    failed: st.failed,
+    adds: st.adds,
+    dels: st.dels,
+    files: Object.keys(st.byWrite ?? {}).length,
   }
 }
 

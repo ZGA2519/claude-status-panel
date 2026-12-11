@@ -343,10 +343,11 @@ test('the pane lists calls newest first with diffs and readable output', async (
     expect(await ui.find({ type: 'Text', text: 'CHANGES' })).toBeUndefined() // statistics have their own tab
     await ui.press({ key: 'tab-stats' })
     expect(await ui.find({ type: 'Button', key: 'stats-written' })).toBeDefined()
-    for (const title of ['CHANGES', 'TOOLS', 'SESSION']) expect(await ui.find({ type: 'Text', text: title })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '+1' })).toBeDefined() // lines added
-    expect(await ui.find({ type: 'Text', text: 'Most used' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'srv · list' })).toBeDefined() // a most-used tool, one row each
+    expect(await ui.find({ type: 'Text', text: 'SESSION' })).toBeDefined()
+    // no card repeats another: lines changed sit on FILES WRITTEN, tool use on TOOL CALLS
+    for (const gone of ['CHANGES', 'TOOLS', 'Most used', 'Lines added']) expect(await ui.find({ type: 'Text', text: gone })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: '+1' })).toBeDefined() // lines added, beside the files-written count
+    expect(await ui.find({ type: 'Text', text: /^srv · list$/ })).toBeUndefined() // the per-tool list stays closed until pressed
     expect(await ui.find({ type: 'Text', text: 'claude-test' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /idle · waiting/ })).toBeDefined()
     await ui.press({ key: 'tab-activity' })
@@ -412,7 +413,7 @@ test('the statistics tiles open what was read, written and called, and how often
     expect(await ui.find({ type: 'Text', text: 'x.ts' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '+2' })).toBeDefined()
     await ui.press({ key: 'stats-tools' })
-    expect((await ui.findAll({ type: 'Text', text: /^Read$/ })).length).toBe(2) // its own list, beside Most used
+    expect((await ui.findAll({ type: 'Text', text: /^Read$/ })).length).toBe(1) // one list of tools, no Most used beside it
     for (const k of ['stats-read', 'stats-written', 'stats-tools']) await ui.press({ key: k }) // closed again: shared by surfaces
     expect(await ui.find({ type: 'Text', text: /^src\/a\.ts$/ })).toBeUndefined()
     await ui.unmount()
@@ -597,5 +598,172 @@ test('Failed opens Activity on the failed calls; a long turn notifies; Copy repo
   expect(copied).toContain('## Statistics')
   expect(copied).toContain('### Prompt 1: “ship it”')
   expect(copied).toContain('- ✕ srv · boom `bad`')
+  await ui.unmount()
+})
+
+test('waiting on the person shows in the header, and a notification follows after half a minute', async ($, on) => {
+  const clock = mock.clock(on)
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('session.state', ($, e) => ({ status: e.status }))
+  const notes: string[] = []
+  const cancelled: string[] = []
+  on('ui.notify', ($, e) => {
+    notes.push(e.text)
+    return { value: { isSent: true, channel: 'terminal_bell' } } as never
+  })
+  on('ui.cancelNotify', ($, e) => {
+    cancelled.push(String((e as { key?: unknown }).key))
+    return { value: { isSent: true } } as never
+  })
+  const session = ($ as unknown as { session: { state: (input: object) => Promise<unknown> } }).session
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+
+  await session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  expect(await ui.find({ type: 'Text', text: /⏸ waiting on you · permission prompt/ })).toBeDefined()
+  await clock.advance(10_000)
+  expect(notes).toEqual([]) // a quick answer needs no notification
+  await session.state({ status: 'busy' })
+  expect(cancelled).toEqual(['waiting'])
+  expect(await ui.find({ type: 'Text', text: /waiting on you/ })).toBeUndefined()
+  await clock.advance(30_000)
+  expect(notes).toEqual([]) // the timer went with the wait
+
+  await session.state({ status: 'waiting', waitingFor: 'input needed' })
+  await clock.advance(30_000)
+  expect(notes).toEqual(['Claude is waiting for your answer'])
+  await ui.unmount()
+})
+
+test('a changed file opens its diff against HEAD; a new file shows every line added', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('fs.read', ($, e) => (e.path.endsWith('new.md') ? { value: 'hello\nworld\n' } : { deny: 'ENOENT' }))
+  on('tool.call', () => ({ result: {}, text: 'ok' }))
+  const runs: string[][] = []
+  on('process.run', ($, e) => {
+    runs.push([...e.argv])
+    const out =
+      e.argv[1] === 'status'
+        ? '## main\n M src/a.ts\n?? new.md\n'
+        : 'diff --git a/src/a.ts b/src/a.ts\nindex 1..2 100644\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n'
+    return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
+  })
+  const tools = $.tool as unknown as { call: (input: object) => Promise<unknown> }
+  await tools.call({ tool: 'Bash', command: 'ls' })
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'git-toggle' })
+  await ui.press({ key: 'git-file-src/a.ts' })
+  expect(runs.at(-1)).toEqual(['git', 'diff', 'HEAD', '--', 'src/a.ts'])
+  const code = await ui.find({ type: 'Code' })
+  expect(code?.props.source).toBe('@@ -1 +1 @@\n-old\n+new') // file headers dropped
+  expect(code?.props.format).toBe('diff')
+  await ui.press({ key: 'git-file-new.md' })
+  expect((await ui.findAll({ type: 'Code' })).map(c => c.props.source)).toContain('@@ -0,0 +1,2 @@\n+hello\n+world')
+  await ui.press({ key: 'git-file-src/a.ts' }) // closed again
+  expect((await ui.findAll({ type: 'Code' })).length).toBe(1)
+  await ui.unmount()
+})
+
+test('the context meter opens a breakdown by category; plan limits alert once per level; API accounts see a cost estimate', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('fs.read', () => ({ deny: 'ENOENT' }))
+  on('session.measure', ($, e) => ({ changed: e.changed }))
+  on('process.run', ($, e) =>
+    e.argv[0] === 'claude'
+      ? ({ value: { exitCode: 0, stdout: '{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY","email":"me@example.com"}', stderr: '' } } as never)
+      : ({ deny: 'no' } as never),
+  )
+  const row = (id: string, name: string, tokens: number, isDeferred = false) => ({ id, name, tokens, color: 'text', isDeferred, kind: 'fixed' })
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      rateLimits: [],
+      context: {
+        tokens: 60_000,
+        window: 200_000,
+        percent: 30,
+        breakdown: {
+          categories: [row('system_prompt', 'System prompt', 3_000), row('mcp_tools', 'MCP tools', 25_000), row('messages', 'Messages', 32_000), row('mcp_tools_deferred', 'MCP tools (deferred)', 9_000, true), row('free_space', 'Free space', 140_000)],
+          totalTokens: 60_000,
+          maxTokens: 200_000,
+          rawMaxTokens: 200_000,
+          autocompactSource: 'model-default',
+          percentage: 30,
+          gridRows: [],
+          model: 'claude-test',
+        },
+      },
+    },
+  }) as never)
+  const notes: string[] = []
+  on('ui.notify', ($, e) => {
+    notes.push(e.text)
+    return { value: { isSent: true, channel: 'terminal_bell' } } as never
+  })
+  const session = ($ as unknown as { session: { measure: (input: object) => Promise<unknown> } }).session
+  const measure = (percentUsed: number) =>
+    session.measure({
+      context: { tokens: 60_000, window: 200_000, percent: 30 },
+      rateLimits: [{ kind: 'seven_day', percentUsed }],
+      cost: { usd: 1.234 },
+      changed: ['context', 'rateLimits', 'cost'],
+    })
+  for (const p of [50, 85, 86, 96]) await measure(p)
+  expect(notes).toEqual(['Weekly limit: 85% used', 'Weekly limit: 96% used'])
+
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'context-toggle' })
+  const parts = (await ui.find({ type: 'Box', key: 'context-parts' }))?.text ?? ''
+  expect(parts).toMatch(/Messages.*32k.*MCP tools.*25k.*System prompt.*3k/s) // largest first
+  expect(parts).not.toMatch(/Free space|deferred/)
+  await ui.press({ key: 'account-refresh' })
+  expect((await ui.find({ type: 'Box', key: 'account' }))?.text).toMatch(/Cost so far.*~\$1\.23.*estimate/s)
+  await ui.unmount()
+})
+
+test('History keeps each session after its summary and lists earlier ones of the folder', async ($, on) => {
+  mock.clock(on)
+  const past = { id: 's1', cwd: '/p', startedAt: 0, updatedAt: 0, prompts: 3, firstPrompt: 'set up CI', headline: 'Set up CI', summary: '**Set up CI**\n- added a workflow', calls: 9, failed: 1, adds: 40, dels: 2, files: 2 }
+  const store = new Map<string, unknown>([['history', [past]], ['report:s1', '# Claude Code session · ~/p\n']])
+  on('store.get', ($, e) => ({ value: store.get(e.key) }))
+  on('store.set', ($, e) => (store.set(e.key, e.value), { value: undefined }))
+  on('store.delete', ($, e) => (store.delete(e.key), { value: undefined }))
+  on('session.id', () => ({ value: 's2' }))
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('model.complete', () => ({ value: { isAnswered: true, text: '**Fixed login**\n- one bug', usage: {} } }) as never)
+  let copied = ''
+  on('ui.copy', ($, e) => {
+    copied = e.text
+    return { value: { isCopied: true } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  const turn = $.turn as unknown as { start: (input: object) => Promise<unknown> }
+  await turn.start({ text: 'fix the login', turnId: 't1' })
+
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'summary-refresh' }) // a summary saves the session
+  await ui.press({ key: 'tab-history' })
+  expect(await ui.find({ type: 'Text', text: /1 earlier session in this folder/ })).toBeDefined() // this one is left out
+  expect(await ui.find({ type: 'Text', text: 'Set up CI' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /3 prompts · 9 tool calls \(1 failed\) · 2 files \+40 −2/ })).toBeDefined()
+  await ui.press({ key: 'history-s1' })
+  expect((await ui.findAll({ type: 'Markdown' })).some(m => String(m.props.text).includes('added a workflow'))).toBe(true)
+  await ui.press({ key: 'history-s1-copy' })
+  expect(copied).toBe('# Claude Code session · ~/p\n')
+
+  const saved = store.get('history') as { id: string; headline: string; firstPrompt: string }[]
+  expect(saved.map(h => h.id)).toEqual(['s2', 's1']) // newest first
+  expect(saved[0]).toMatchObject({ headline: 'Fixed login', firstPrompt: 'fix the login' })
+  expect(String(store.get('report:s2'))).toContain('## Summary\n\n**Fixed login**')
   await ui.unmount()
 })
