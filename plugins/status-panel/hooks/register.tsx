@@ -308,8 +308,13 @@ const isStaged = (f: { code: string }) => !' ?'.includes(f.code[0] ?? ' ')
 /** The Git tab's branches and stashes. */
 async function loadGitMore($: EngineInterface): Promise<void> {
   const out = (argv: string[]) => $.process.run(argv, { timeoutMs: 10_000 }).then(r => (r.exitCode === 0 ? r.stdout : ''), () => '')
-  const [branches, stashes] = await Promise.all([out(['git', 'branch', '--format=%(refname:short)']), out(['git', 'stash', 'list', '--format=%gd%x09%s'])])
-  await update($, gitMore, () => ({ branches: branches.split('\n').filter(Boolean), stashes: stashesOf(stashes) }))
+  const [branches, stashes, remotes] = await Promise.all([
+    out(['git', 'branch', '--format=%(refname:short)']),
+    out(['git', 'stash', 'list', '--format=%gd%x09%s']),
+    out(['git', 'remote']),
+  ])
+  const names = (s: string) => s.split('\n').filter(Boolean)
+  await update($, gitMore, () => ({ branches: names(branches), stashes: stashesOf(stashes), remotes: names(remotes) }))
 }
 
 /** One git command from the Git tab, one at a time: what it printed is shown, then the tree is read again. */
@@ -323,7 +328,7 @@ async function runGit($: EngineInterface, args: string[], stdin?: string): Promi
   await update($, gitOut, () => ({ cmd, text: '', isOk: true, isRunning: true }))
   // no terminal to ask for a password in: a push or pull that needs one fails rather than hangs
   const r = await $.process
-    .run(['git', ...args], { stdin, timeoutMs: 120_000, env: { GIT_TERMINAL_PROMPT: '0' } })
+    .run(['git', ...args], { stdin, timeoutMs: 600_000, env: { GIT_TERMINAL_PROMPT: '0' } })
     .catch(err => ({ exitCode: 1, stdout: '', stderr: errText(err) }))
   const text = clip([r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n'))
   await update($, gitOut, () => ({ cmd, text, isOk: r.exitCode === 0, isRunning: false }))
@@ -1673,8 +1678,44 @@ export const register: Register = on => {
         </Box>
       )
     }
+    const outView = out && (
+      <Box key="git-output" flexDirection="column">
+        <Box flexDirection="row" gap={1} alignItems="center">
+          <Text color={out.isRunning ? 'suggestion' : out.isOk ? 'success' : 'error'} wrap="truncate-end">
+            {out.isRunning ? '…' : out.isOk ? '✓' : '✕'} {out.cmd}
+          </Text>
+          <Box flexGrow={1} />
+          <Button key="git-output-close" plain onPress={() => update($, gitOut, () => null)}>
+            <Text dimColor>✕</Text>
+          </Button>
+        </Box>
+        {out.text !== '' && <Code source={out.text} />}
+      </Box>
+    )
+    // no repo here: start one, or clone one into the folder while it is still empty (Finder's .DS_Store aside)
+    const entries = view === 'git' && !repo ? await $.fs.list().catch(() => undefined) : undefined
+    const isEmptyDir = entries?.every(x => x.name === '.DS_Store') ?? false
     const gitView = !repo ? (
-      <Text dimColor>{cwd} is not in a git repository.</Text>
+      <Box flexDirection="column" gap={1}>
+        <Text dimColor>{home} is not in a git repository.</Text>
+        <Box flexDirection="row" gap={1}>
+          <Button key="git-init" label="⎇ Init git here" variant="primary" onPress={() => runGit($, ['init'])} />
+        </Box>
+        {isEmptyDir &&
+          Input && (
+            <Input
+              key="git-clone"
+              placeholder="Or clone a repository into this empty folder: its URL, then Enter"
+              submitLabel="clone"
+              onSubmit={async v => {
+                if (!v.trim()) return
+                await $.fs.remove(`${cwd}/.DS_Store`).catch(() => {}) // git clones only into a folder with nothing in it
+                await runGit($, ['clone', '--', v.trim(), '.'])
+              }}
+            />
+          )}
+        {outView}
+      </Box>
     ) : (
       <Box flexDirection="column" gap={1}>
         <Box key="git-head" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
@@ -1694,20 +1735,15 @@ export const register: Register = on => {
           />
           <Button key="git-tab-refresh" label="↻" onPress={() => Promise.all([checkGit($), loadGitMore($)])} />
         </Box>
-        {out && (
-          <Box key="git-output" flexDirection="column">
-            <Box flexDirection="row" gap={1} alignItems="center">
-              <Text color={out.isRunning ? 'suggestion' : out.isOk ? 'success' : 'error'} wrap="truncate-end">
-                {out.isRunning ? '…' : out.isOk ? '✓' : '✕'} {out.cmd}
-              </Text>
-              <Box flexGrow={1} />
-              <Button key="git-output-close" plain onPress={() => update($, gitOut, () => null)}>
-                <Text dimColor>✕</Text>
-              </Button>
-            </Box>
-            {out.text !== '' && <Code source={out.text} />}
-          </Box>
+        {more?.remotes.length === 0 && Input && (
+          <Input
+            key="git-remote"
+            placeholder="No remote yet: its URL, then Enter, adds it as origin for Push and Pull"
+            submitLabel="add"
+            onSubmit={v => v.trim() !== '' && runGit($, ['remote', 'add', '--', 'origin', v.trim()])}
+          />
         )}
+        {outView}
         {gitCard(
           'git-changes',
           repo.files.length ? `CHANGES · ${stagedN} staged of ${repo.files.length}` : 'CHANGES',
