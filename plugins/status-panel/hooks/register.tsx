@@ -11,6 +11,7 @@ import {
   describe,
   diffBody,
   FAILED_FILTER,
+  clip,
   fmtDur,
   fmtNum,
   gitPath,
@@ -22,6 +23,7 @@ import {
   prettyTool,
   rel,
   sessionMarkdown,
+  stashesOf,
   syncModeOf,
   taskNotificationOf,
   untrackedDiff,
@@ -62,6 +64,9 @@ const commitDraft = atom({ plugin: 'status-panel', key: 'commitDraft' } as const
 const snippets = atom({ plugin: 'status-panel', key: 'snippets' } as const, [])
 const isCompact = atom({ plugin: 'status-panel', key: 'isCompact' } as const, false)
 const tasks = atom({ plugin: 'status-panel', key: 'tasks' } as const, [])
+const gitMore = atom({ plugin: 'status-panel', key: 'gitMore' } as const, null)
+const gitOut = atom({ plugin: 'status-panel', key: 'gitOut' } as const, null)
+const armed = atom({ plugin: 'status-panel', key: 'armed' } as const, null)
 
 const TINT = { running: 'warning', done: 'success', error: 'error' } as const
 const BADGE = { running: '● RUNNING', done: '✓ DONE', error: '✕ FAILED' } as const
@@ -297,24 +302,53 @@ const resetsIn = (resetsAt: string | undefined, now: number) =>
 const limitAlerted = new Map<string, number>()
 let waitTimer: ReturnType<EngineInterface['clock']['after']> | undefined
 
-type Surface = Parameters<EngineInterface['ui']['copy']>[0]['surface']
+/** Porcelain's X column: the file has changes in the index. */
+const isStaged = (f: { code: string }) => !' ?'.includes(f.code[0] ?? ' ')
 
-/** A commit message for the working tree, drafted by Haiku from the diff and the session's summary, then copied. */
-async function draftCommit($: EngineInterface, surface: Surface): Promise<void> {
+/** The Git tab's branches and stashes. */
+async function loadGitMore($: EngineInterface): Promise<void> {
+  const out = (argv: string[]) => $.process.run(argv, { timeoutMs: 10_000 }).then(r => (r.exitCode === 0 ? r.stdout : ''), () => '')
+  const [branches, stashes] = await Promise.all([out(['git', 'branch', '--format=%(refname:short)']), out(['git', 'stash', 'list', '--format=%gd%x09%s'])])
+  await update($, gitMore, () => ({ branches: branches.split('\n').filter(Boolean), stashes: stashesOf(stashes) }))
+}
+
+/** One git command from the Git tab, one at a time: what it printed is shown, then the tree is read again. */
+async function runGit($: EngineInterface, args: string[], stdin?: string): Promise<boolean> {
+  if ((await read($, gitOut))?.isRunning) {
+    void $.ui.toast('A git command is still running')
+    return false
+  }
+  const cmd = ['git', ...args].join(' ')
+  await update($, armed, () => null)
+  await update($, gitOut, () => ({ cmd, text: '', isOk: true, isRunning: true }))
+  // no terminal to ask for a password in: a push or pull that needs one fails rather than hangs
+  const r = await $.process
+    .run(['git', ...args], { stdin, timeoutMs: 120_000, env: { GIT_TERMINAL_PROMPT: '0' } })
+    .catch(err => ({ exitCode: 1, stdout: '', stderr: errText(err) }))
+  const text = clip([r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n'))
+  await update($, gitOut, () => ({ cmd, text, isOk: r.exitCode === 0, isRunning: false }))
+  await Promise.all([checkGit($), loadGitMore($)])
+  return r.exitCode === 0
+}
+
+/** A commit message for what ✓ Commit would take, drafted by Haiku from the diff and the session's summary. */
+async function draftCommit($: EngineInterface): Promise<void> {
   if ((await read($, commitDraft))?.isDrafting) return
   await update($, commitDraft, () => ({ text: '', isDrafting: true }))
   try {
     const out = (argv: string[]) => $.process.run(argv, { timeoutMs: 15_000 }).then(r => (r.exitCode === 0 ? r.stdout : ''), () => '')
-    const [stat, diff, g, sm, ps] = await Promise.all([out(['git', 'diff', '--stat', 'HEAD']), out(['git', 'diff', 'HEAD']), read($, git), read($, summary), read($, prompts)])
-    const untracked = (g?.files ?? []).filter(f => f.code === '??').map(f => gitPath(f.path))
-    if (!diff.trim() && untracked.length === 0) throw new Error('nothing to commit against HEAD')
+    const g = await read($, git)
+    // what ✓ Commit takes: the staged changes when some are staged, else everything (new files too)
+    const base = g?.files.some(isStaged) ? '--cached' : 'HEAD'
+    const [stat, diff, sm, ps] = await Promise.all([out(['git', 'diff', '--stat', base]), out(['git', 'diff', base]), read($, summary), read($, prompts)])
+    const untracked = base === 'HEAD' ? (g?.files ?? []).filter(f => f.code === '??').map(f => gitPath(f.path)) : []
+    if (!diff.trim() && untracked.length === 0) throw new Error('nothing to commit')
     const prompt = commitPrompt({ summary: sm.text, prompt: ps.at(-1)?.text ?? '', stat, diff, untracked })
     const r = await $.model.complete({ model: 'haiku', system: COMMIT_SYSTEM, prompt, maxTokens: 400 })
     if (!r.isAnswered || !r.text.trim()) throw new Error(r.isAnswered ? 'empty reply' : r.reason)
     const text = cleanCommit(r.text)
     await update($, commitDraft, () => ({ text, isDrafting: false }))
-    const isCopied = await $.ui.copy({ text, surface }).then(c => c.isCopied, () => false)
-    void $.ui.toast(isCopied ? 'Commit message copied' : 'Commit message drafted')
+    void $.ui.toast('Commit message drafted: read it over, then ✓ Commit')
   } catch (err) {
     await update($, commitDraft, () => ({ text: '', isDrafting: false, error: errText(err) }))
   }
@@ -884,6 +918,7 @@ export const register: Register = on => {
 
     const setTab = async (t: Tab) => {
       if (t === 'agents') await refreshAgents($).catch(() => {})
+      if (t === 'git') await Promise.all([checkGit($), loadGitMore($)])
       if (t === 'history') {
         await editSnippets($)
         // the stored list: sessions in other windows save to it too
@@ -901,6 +936,7 @@ export const register: Register = on => {
         {tabButton('summary', 'Summary')}
         {tabButton('activity', 'Activity')}
         {tabButton('agents', runningTasks.length ? `Agents (${runningTasks.length})` : 'Agents')}
+        {tabButton('git', repo?.files.length ? `Git (${repo.files.length})` : 'Git')}
         {tabButton('fornix', servers.some(sv => sv.state === 'down') ? 'Fornix ✕' : servers.length > 1 ? `Fornix (${servers.length})` : 'Fornix')}
         {tabButton('history', 'History & Snippets')}
       </Box>
@@ -1067,7 +1103,6 @@ export const register: Register = on => {
 
     const ctxCells = Math.min(10, Math.round((use?.percent ?? 0) / 10))
     const ctxTint = (use?.percent ?? 0) >= CONTEXT_WARN ? 'error' : (use?.percent ?? 0) >= 60 ? 'warning' : 'success'
-    const isGitOpen = pins.includes('git-files')
     const isContextOpen = pins.includes('context-parts')
     const changed = repo?.files.filter(f => f.code !== '??').length ?? 0
     const untracked = (repo?.files.length ?? 0) - changed
@@ -1579,6 +1614,209 @@ export const register: Register = on => {
     )
 
     // what this folder keeps: the prompts saved to reuse, then the sessions before this one
+    // Git: the tree, a commit box Haiku can fill, stashes, branches, and what the last command printed
+    const more = await read($, gitMore)
+    const out = await read($, gitOut)
+    const arm = await read($, armed)
+    if (view === 'git' && repo && !more) void loadGitMore($) // a tab restored from an earlier session
+    const stagedN = repo?.files.filter(isStaged).length ?? 0
+    // a destructive action takes two presses: the first arms it and says what the second does
+    const twice = (key: string, run: () => Promise<unknown>) => async () => {
+      if ((await read($, armed)) !== key) return void (await update($, armed, () => key))
+      await run()
+    }
+    const setMsg = (text: string) => update($, commitDraft, d => ({ isDrafting: false, ...d, text, error: undefined }))
+    const commit = async () => {
+      const msg = (await read($, commitDraft))?.text.trim() ?? ''
+      if (!msg) return draftCommit($) // nothing written yet: Haiku drafts one to read over first
+      const g = await read($, git)
+      if (!g?.files.some(isStaged) && !(await runGit($, ['add', '-A']))) return
+      if (await runGit($, ['commit', '-F', '-'], msg)) await update($, commitDraft, () => null)
+    }
+    const gitButton = (key: string, label: string, run: () => Promise<unknown>, tint?: 'error' | 'success') => (
+      <Button key={key} plain onPress={run}>
+        <Text color={arm === key ? 'error' : (tint ?? 'suggestion')}>{arm === key ? `${label}: press again` : label}</Text>
+      </Button>
+    )
+    const gitCard = (key: string, title: string, aside: JSX.Element | false, body: JSX.Element | (JSX.Element | false)[]) => (
+      <Box key={key} flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
+        <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+          <Text dimColor bold>
+            {title}
+          </Text>
+          <Box flexGrow={1} />
+          {aside}
+        </Box>
+        {body}
+      </Box>
+    )
+    const fileRow = (f: { code: string; path: string }) => {
+      const path = gitPath(f.path)
+      const [x = ' ', y = ' '] = f.code
+      const isDiffOpen = pins.includes(`git-diff:${f.path}`)
+      const diff = diffs[f.path]
+      return (
+        <Box key={`git-${f.path}`} flexDirection="column">
+          <Box flexDirection="row" gap={1} alignItems="center">
+            <Button key={`git-file-${f.path}`} plain onPress={() => openDiff(f)}>
+              <Text color="success">{x.replace(' ', '·')}</Text>
+              <Text color={y === '?' ? 'warning' : 'error'}>{y.replace(' ', '·')}</Text>
+              <Text wrap="truncate-start"> {f.path}</Text>
+              <Text dimColor> {isDiffOpen ? '▾' : '▸'}</Text>
+            </Button>
+            <Box flexGrow={1} />
+            {y !== ' ' && gitButton(`git-add-${f.path}`, '＋ stage', () => runGit($, ['add', '-A', '--', path]), 'success')}
+            {isStaged(f) && gitButton(`git-unstage-${f.path}`, '− unstage', () => runGit($, ['reset', '-q', '--', path]))}
+            {!' ?'.includes(y) && gitButton(`git-discard-${f.path}`, '↺ discard', twice(`git-discard-${f.path}`, () => runGit($, ['restore', '--', path])))}
+          </Box>
+          {isDiffOpen && <Code source={diff ?? 'loading…'} format={diff?.startsWith('@@') ? 'diff' : undefined} path={path} />}
+        </Box>
+      )
+    }
+    const gitView = !repo ? (
+      <Text dimColor>{cwd} is not in a git repository.</Text>
+    ) : (
+      <Box flexDirection="column" gap={1}>
+        <Box key="git-head" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+          <Text bold color="claude">
+            ⎇ {repo.branch}
+          </Text>
+          <Text dimColor>{repo.upstream ? `→ ${repo.upstream}` : 'no upstream'}</Text>
+          {repo.ahead > 0 && <Text color="success">↑{repo.ahead}</Text>}
+          {repo.behind > 0 && <Text color="warning">↓{repo.behind}</Text>}
+          <Box flexGrow={1} />
+          <Button key="git-pull" label={repo.behind ? `↓ Pull ${repo.behind}` : '↓ Pull'} onPress={() => runGit($, ['pull', '--no-edit'])} />
+          <Button
+            key="git-push"
+            label={repo.ahead ? `↑ Push ${repo.ahead}` : '↑ Push'}
+            // ponytail: a branch with no upstream goes to `origin`; pick a remote if one ever isn't
+            onPress={() => runGit($, repo.upstream ? ['push'] : ['push', '-u', 'origin', 'HEAD'])}
+          />
+          <Button key="git-tab-refresh" label="↻" onPress={() => Promise.all([checkGit($), loadGitMore($)])} />
+        </Box>
+        {out && (
+          <Box key="git-output" flexDirection="column">
+            <Box flexDirection="row" gap={1} alignItems="center">
+              <Text color={out.isRunning ? 'suggestion' : out.isOk ? 'success' : 'error'} wrap="truncate-end">
+                {out.isRunning ? '…' : out.isOk ? '✓' : '✕'} {out.cmd}
+              </Text>
+              <Box flexGrow={1} />
+              <Button key="git-output-close" plain onPress={() => update($, gitOut, () => null)}>
+                <Text dimColor>✕</Text>
+              </Button>
+            </Box>
+            {out.text !== '' && <Code source={out.text} />}
+          </Box>
+        )}
+        {gitCard(
+          'git-changes',
+          repo.files.length ? `CHANGES · ${stagedN} staged of ${repo.files.length}` : 'CHANGES',
+          repo.files.length > 0 && (
+            <Box flexDirection="row" gap={1}>
+              {gitButton('git-add-all', '＋ Stage all', () => runGit($, ['add', '-A']), 'success')}
+              {stagedN > 0 && gitButton('git-unstage-all', '− Unstage all', () => runGit($, ['reset', '-q']))}
+              {gitButton('git-reset-hard', '⚠ Discard all', twice('git-reset-hard', () => runGit($, ['reset', '--hard', 'HEAD'])), 'error')}
+            </Box>
+          ),
+          repo.files.length === 0
+            ? [<Text dimColor>Nothing to commit: the working tree matches HEAD.</Text>]
+            : [
+                ...repo.files.slice(0, 50).map(fileRow),
+                repo.files.length > 50 && <Text dimColor>… {repo.files.length - 50} more</Text>,
+              ],
+        )}
+        {gitCard(
+          'commit-box',
+          'COMMIT',
+          <Box flexDirection="row" gap={1}>
+            <Button key="commit-draft" plain onPress={() => draftCommit($)}>
+              <Text color="suggestion">{draftMsg?.isDrafting ? 'drafting…' : '✎ Draft message'}</Text>
+            </Button>
+            {!!draftMsg?.text && (
+              <Button key="commit-copy" plain onPress={copyDraft}>
+                <Text color="suggestion">⧉ Copy</Text>
+              </Button>
+            )}
+            {draftMsg && (
+              <Button key="commit-close" plain onPress={() => update($, commitDraft, () => null)}>
+                <Text dimColor>✕</Text>
+              </Button>
+            )}
+          </Box>,
+          [
+            Input ? (
+              <Input
+                key="commit-msg"
+                rows={4}
+                placeholder="Commit message: ✎ Draft writes one from the diff"
+                submitLabel="commit"
+                value={draftMsg?.text ?? ''}
+                onInput={v => setMsg(v)}
+                onSubmit={v => setMsg(v).then(commit)}
+              />
+            ) : (
+              draftMsg?.text && <Code source={draftMsg.text} />
+            ),
+            draftMsg?.isDrafting === true && (
+              <Text dimColor italic>
+                drafting from the diff…
+              </Text>
+            ),
+            !!draftMsg?.error && <Text color="error">Could not draft one: {draftMsg.error}</Text>,
+            <Box flexDirection="row" gap={1} flexWrap="wrap">
+              <Button
+                key="git-commit"
+                label={!draftMsg?.text.trim() ? '✎ Draft, then commit' : stagedN ? `✓ Commit ${stagedN} staged` : '✓ Commit all'}
+                variant="primary"
+                onPress={commit}
+              />
+              {gitButton('git-undo-commit', '↶ Undo last commit', twice('git-undo-commit', () => runGit($, ['reset', '--soft', 'HEAD~1'])))}
+            </Box>,
+          ],
+        )}
+        {gitCard(
+          'git-stashes',
+          `STASHES${more?.stashes.length ? ` · ${more.stashes.length}` : ''}`,
+          repo.files.length > 0 && gitButton('git-stash', '⇩ Stash changes', () => runGit($, ['stash', 'push', '-u'])),
+          (more?.stashes ?? []).map(st => (
+            <Box key={`stash-${st.ref}`} flexDirection="row" gap={1} alignItems="center">
+              <Text color="claude">{st.ref}</Text>
+              <Text dimColor wrap="truncate-end">
+                {st.text}
+              </Text>
+              <Box flexGrow={1} />
+              {gitButton(`git-pop-${st.ref}`, '⇧ Pop', () => runGit($, ['stash', 'pop', st.ref]), 'success')}
+              {gitButton(`git-drop-${st.ref}`, '✕ Drop', twice(`git-drop-${st.ref}`, () => runGit($, ['stash', 'drop', st.ref])), 'error')}
+            </Box>
+          )),
+        )}
+        {gitCard('git-branches', 'BRANCHES', false, [
+          ...(more?.branches ?? []).map(b =>
+            b === repo.branch ? (
+              <Text key={`branch-${b}`}>
+                <Text color="claude">● {b}</Text>
+                <Text dimColor> current</Text>
+              </Text>
+            ) : (
+              <Box key={`branch-${b}`} flexDirection="row" gap={1} alignItems="center">
+                <Text>○ {b}</Text>
+                <Box flexGrow={1} />
+                {gitButton(`git-switch-${b}`, '⇄ Switch', () => runGit($, ['switch', b]))}
+                {gitButton(`git-merge-${b}`, `⤵ Merge into ${repo.branch}`, () => runGit($, ['merge', '--no-edit', b]))}
+              </Box>
+            ),
+          ),
+          Input && (
+            <Input
+              key="git-new-branch"
+              placeholder="New branch from here: name, then Enter"
+              submitLabel="create"
+              onSubmit={v => v.trim() !== '' && runGit($, ['switch', '-c', v.trim()])}
+            />
+          ),
+        ])}
+      </Box>
+    )
     const historyView = (
       <Box flexDirection="column" gap={2}>
         {snippetsView}
@@ -1695,68 +1933,14 @@ export const register: Register = on => {
                   {repo.files.length === 0 ? (
                     <Text dimColor>· clean</Text>
                   ) : (
-                    <Button key="git-toggle" plain dimColor={!isGitOpen} onPress={() => toggle('git-files')}>
-                      {`· ${[changed && `${changed} changed`, untracked && `${untracked} untracked`].filter(Boolean).join(' · ')} ${isGitOpen ? '▾' : '▸'}`}
+                    <Button key="git-toggle" plain dimColor onPress={() => setTab('git')}>
+                      {`· ${[changed && `${changed} changed`, untracked && `${untracked} untracked`].filter(Boolean).join(' · ')} ▸`}
                     </Button>
                   )}
                   <Box flexGrow={1} />
-                  {repo.files.length > 0 && (
-                    <Button key="commit-draft" plain onPress={() => draftCommit($, e.surface)}>
-                      <Text color="suggestion">{draftMsg?.isDrafting ? 'drafting…' : '✎ Commit message'}</Text>
-                    </Button>
-                  )}
                   <Button key="git-refresh" plain onPress={() => checkGit($)}>
                     <Text color="suggestion">↻</Text>
                   </Button>
-                </Box>
-              )}
-              {repo && isGitOpen &&
-                repo.files.slice(0, 20).map(f => {
-                  const isDiffOpen = pins.includes(`git-diff:${f.path}`)
-                  const diff = diffs[f.path]
-                  return (
-                    <Box key={`git-${f.path}`} flexDirection="column">
-                      <Button key={`git-file-${f.path}`} plain onPress={() => openDiff(f)}>
-                        <Text color={f.code === '??' ? 'warning' : f.code.includes('D') ? 'error' : 'success'}>{f.code.replace(/ /g, '·')}</Text>
-                        <Text wrap="truncate-start"> {f.path}</Text>
-                        <Text dimColor> {isDiffOpen ? '▾' : '▸'}</Text>
-                      </Button>
-                      {isDiffOpen && (
-                        <Code
-                          source={diff ?? 'loading…'}
-                          format={diff?.startsWith('@@') ? 'diff' : undefined}
-                          path={gitPath(f.path)}
-                        />
-                      )}
-                    </Box>
-                  )
-                })}
-              {repo && isGitOpen && repo.files.length > 20 && <Text dimColor>… {repo.files.length - 20} more</Text>}
-              {draftMsg && (
-                <Box key="commit-box" flexDirection="column" marginTop={1}>
-                  <Box flexDirection="row" gap={1} alignItems="center">
-                    <Text dimColor bold>
-                      COMMIT MESSAGE
-                    </Text>
-                    <Box flexGrow={1} />
-                    {draftMsg.text !== '' && (
-                      <Button key="commit-copy" plain onPress={copyDraft}>
-                        <Text color="suggestion">⧉ Copy</Text>
-                      </Button>
-                    )}
-                    <Button key="commit-close" plain onPress={() => update($, commitDraft, () => null)}>
-                      <Text dimColor>✕</Text>
-                    </Button>
-                  </Box>
-                  {draftMsg.isDrafting ? (
-                    <Text dimColor italic>
-                      drafting from the diff…
-                    </Text>
-                  ) : draftMsg.error ? (
-                    <Text color="error">Could not draft one: {draftMsg.error}</Text>
-                  ) : (
-                    <Code source={draftMsg.text} />
-                  )}
                 </Box>
               )}
             </Box>
@@ -1811,7 +1995,7 @@ export const register: Register = on => {
 
         {tabBar}
 
-        {view === 'fornix' ? fornixView : view === 'activity' ? activityView : view === 'history' ? historyView : view === 'agents' ? agentsView : summaryView}
+        {view === 'fornix' ? fornixView : view === 'activity' ? activityView : view === 'history' ? historyView : view === 'agents' ? agentsView : view === 'git' ? gitView : summaryView}
       </Box>
     )
   })

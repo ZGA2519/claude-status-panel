@@ -8,7 +8,7 @@
     {
       "name": "status-panel",
       "source": "./plugins/status-panel",
-      "description": "Side panel: session summary, statistics, activity with diffs, fornix memory, and a dancing mascot"
+      "description": "Side panel: session summary and statistics, activity with diffs, background agents, git, fornix memory, and a dancing mascot"
     },
     {
       "name": "catppuccin-mocha",

@@ -175,10 +175,11 @@ export const fmtNum = (n: number) => (n >= 1e6 ? `${one(n / 1e6)}M` : n >= 1e3 ?
 /** `git status --porcelain=v1 -b`: the `##` branch line, then one `XY path` line per changed file. */
 export function gitStatusOf(stdout: string): GitStatus {
   const [head = '', ...rest] = stdout.split('\n')
-  const m = /^## (?:No commits yet on |Initial commit on )?(.+?)(?:\.\.\.\S+)?(?: \[(.*)\])?$/.exec(head)
-  const track = m?.[2] ?? ''
+  const m = /^## (?:No commits yet on |Initial commit on )?(.+?)(?:\.\.\.(\S+))?(?: \[(.*)\])?$/.exec(head)
+  const track = m?.[3] ?? ''
   return {
     branch: m?.[1] ?? '?',
+    upstream: m?.[2],
     ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0),
     behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0),
     files: rest.filter(l => l.length > 3).map(l => ({ code: l.slice(0, 2), path: l.slice(3) })),
@@ -199,6 +200,13 @@ export const untrackedDiff = (text: string) => {
   const added = lines(text).map(l => `+${l}`)
   return patchToDiff([{ oldStart: 0, oldLines: 0, newStart: 1, newLines: added.length, lines: added }])
 }
+
+/** `git stash list --format=%gd%x09%s`: one `{ ref, text }` per stash, newest first. */
+export const stashesOf = (stdout: string) =>
+  lines(stdout).flatMap(l => {
+    const [ref = '', text = ''] = l.split('\t')
+    return ref.startsWith('stash@') ? [{ ref, text }] : []
+  })
 
 /** What the History tab keeps of a session: counts and its summary, without the tool calls. */
 export function historyEntryOf(s: { id: string; cwd: string; prompts: Prompt[]; summary: SessionSummary; stats: Stats; now: number }): HistoryEntry {

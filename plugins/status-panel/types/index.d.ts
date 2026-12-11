@@ -99,6 +99,8 @@ export type HistoryEntry = {
 /** `git status --porcelain=v1 -b` of the working directory; null when it is not a repo. */
 export type GitStatus = {
   branch: string
+  /** The branch it tracks (`origin/main`); absent when it tracks none. */
+  upstream?: string
   ahead: number
   behind: number
   /** `code` is porcelain's two-letter XY status (`M `, ` M`, `??`, `R `…). */
@@ -169,7 +171,7 @@ export type BgTask = {
   parentId?: string
 }
 
-export type Tab = 'summary' | 'activity' | 'agents' | 'fornix' | 'history'
+export type Tab = 'summary' | 'activity' | 'agents' | 'git' | 'fornix' | 'history'
 
 declare module 'claude-code' {
   interface PluginState {
@@ -207,6 +209,12 @@ declare module 'claude-code' {
       isCompact: boolean
       /** Subagents and background commands this session started, newest first (the newest 50). */
       tasks: BgTask[]
+      /** The Git tab's branches and stashes, read when it opens and after each of its actions. */
+      gitMore: { branches: string[]; stashes: { ref: string; text: string }[] } | null
+      /** The Git tab's last command and what it printed. */
+      gitOut: { cmd: string; text: string; isOk: boolean; isRunning: boolean } | null
+      /** The destructive Git action pressed once, waiting for the second press that confirms it. */
+      armed: string | null
     }
   }
 }

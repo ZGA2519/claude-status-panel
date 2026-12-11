@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { accountLines, accountOf, cleanCommit, commitPrompt, contextLine, describe, fmtNum, gitStatusOf, human, matches, mcpRows, patchToDiff, sessionMarkdown, syncModeOf, taskNotificationOf } from './format'
+import { accountLines, accountOf, cleanCommit, commitPrompt, contextLine, describe, fmtNum, gitStatusOf, human, matches, mcpRows, patchToDiff, sessionMarkdown, stashesOf, syncModeOf, taskNotificationOf } from './format'
 import { DEFAULT_MASCOT, mascot, mascotText } from './mascot'
 import type { Call, MascotAssets } from '../types'
 
@@ -457,6 +457,7 @@ test('the pane shows the signed-in account under the working directory', async (
 test('gitStatusOf reads porcelain status, is:failed keeps failed calls, and the report is Markdown', async () => {
   expect(gitStatusOf('## main...origin/main [ahead 2, behind 1]\n M src/a.ts\nA  b.ts\n?? notes/\n')).toEqual({
     branch: 'main',
+    upstream: 'origin/main',
     ahead: 2,
     behind: 1,
     files: [{ code: ' M', path: 'src/a.ts' }, { code: 'A ', path: 'b.ts' }, { code: '??', path: 'notes/' }],
@@ -772,7 +773,7 @@ test('History keeps each session after its summary and lists earlier ones of the
   await ui.unmount()
 })
 
-test('✎ Commit message drafts one from the diff and the summary, copies it, and shows it under the git line', async ($, on) => {
+test('the Git tab stages, commits with a drafted message, pushes, stashes and switches branches', async ($, on) => {
   mock.clock(on)
   on('session.cwd', () => ({ value: '/w' }))
   on('session.model', () => ({ value: 'claude-test' }))
@@ -780,43 +781,102 @@ test('✎ Commit message drafts one from the diff and the summary, copies it, an
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('tool.call', () => ({ result: {}, text: 'ok' }))
   on('fs.read', () => ({ deny: 'ENOENT' }))
+  on('ui.toast', () => ({ value: undefined }))
+  let status = '## main\n M src/login.ts\n?? src/retry.ts\n'
+  const runs: { argv: string[]; stdin?: string }[] = []
   on('process.run', ($, e) => {
+    const [, cmd, flag] = e.argv
+    if (cmd !== 'status') runs.push({ argv: e.argv.slice(1), stdin: e.init?.stdin })
     const out =
-      e.argv[1] === 'status' ? '## main\n M src/login.ts\n?? src/retry.ts\n'
-      : e.argv[2] === '--stat' ? ' src/login.ts | 4 ++--\n'
-      : '@@ -1 +1 @@\n-retry()\n+retryTwice()\n'
+      cmd === 'status' ? status
+      : cmd === 'branch' ? 'main\nfeature\n'
+      : cmd === 'stash' && flag === 'list' ? 'stash@{0}\tWIP on main: 1a2b3c old idea\n'
+      : cmd === 'diff' && flag === '--stat' ? ' src/login.ts | 4 ++--\n'
+      : cmd === 'diff' ? '@@ -1 +1 @@\n-retry()\n+retryTwice()\n'
+      : cmd === 'push' ? 'To github.com:o/r.git\n * [new branch] main -> main'
+      : ''
     return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
   })
+  const ran = () => runs.filter(r => !['branch', 'stash list', 'diff'].some(c => r.argv.join(' ').startsWith(c))).map(r => r.argv.join(' '))
   let asked = ''
   on('model.complete', ($, e) => {
     asked = e.prompt
     return { value: { isAnswered: true, text: '```\nfix(login): retry twice\n\n- the second try covers a slow token\n```', usage: {} } } as never
   })
-  let copied = ''
-  on('ui.copy', ($, e) => {
-    copied = e.text
-    return { value: { isCopied: true } } as never
-  })
-  on('ui.toast', () => ({ value: undefined }))
   const raise = $ as unknown as { turn: { start: (input: object) => Promise<unknown> }; tool: { call: (input: object) => Promise<unknown> } }
   await raise.turn.start({ text: 'make login retry', turnId: 't1' })
   await raise.tool.call({ tool: 'Edit', file_path: '/w/src/login.ts', old_string: 'a', new_string: 'b' })
 
   const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
-  await ui.press({ key: 'commit-draft' })
+  await ui.press({ key: 'git-toggle' }) // the header's counts open the Git tab
+  expect(await ui.find({ type: 'Button', key: 'tab-git' })).toMatchObject({ props: { label: 'Git (2)', variant: 'primary' } })
+  expect((await ui.find({ type: 'Box', key: 'git-head' }))?.text).toMatch(/⎇ main.*no upstream/s)
+  expect((await ui.find({ type: 'Box', key: 'git-branches' }))?.text).toMatch(/● main.*current.*○ feature/s)
+  expect((await ui.find({ type: 'Box', key: 'git-stashes' }))?.text).toMatch(/stash@\{0\}.*WIP on main: 1a2b3c old idea/s)
+
+  // nothing staged, nothing written: the first press drafts from every change (new files too), the box holds it
+  expect(await ui.find({ type: 'Button', key: 'git-commit' })).toMatchObject({ props: { label: '✎ Draft, then commit' } })
+  await ui.press({ key: 'git-commit' })
   expect(asked).toContain('The latest request: make login retry')
-  expect(asked).toContain('src/login.ts | 4 ++--')
+  expect(asked).toContain('git diff --stat HEAD:\n src/login.ts | 4 ++--')
   expect(asked).toContain('New, untracked files:\nsrc/retry.ts')
-  expect(asked).toContain('+retryTwice()')
   const msg = 'fix(login): retry twice\n\n- the second try covers a slow token'
-  expect(copied).toBe(msg) // the fence dropped
-  expect((await ui.find({ type: 'Code' }))?.props.source).toBe(msg)
-  await ui.press({ key: 'commit-close' })
-  expect(await ui.find({ type: 'Text', text: 'COMMIT MESSAGE' })).toBeUndefined()
+  expect((await ui.find({ type: 'Input', key: 'commit-msg' }))?.props.value).toBe(msg) // the fence dropped
+  expect(ran()).toEqual([]) // nothing committed yet
+  await ui.input({ key: 'commit-msg', text: 'fix(login): retry twice', kind: 'change' }) // edited by hand
+  expect(await ui.find({ type: 'Button', key: 'git-commit' })).toMatchObject({ props: { label: '✓ Commit all' } })
+  await ui.press({ key: 'git-commit' })
+  expect(ran()).toEqual(['add -A', 'commit -F -'])
+  expect(runs.find(r => r.argv[0] === 'commit')?.stdin).toBe('fix(login): retry twice')
+  expect((await ui.find({ type: 'Input', key: 'commit-msg' }))?.props.value).toBe('') // cleared once committed
+
+  // one file staged: the draft reads the staged diff only, ✓ Commit takes just that
+  runs.length = 0
+  status = '## main...origin/main [ahead 1]\nM  src/login.ts\n?? src/retry.ts\n'
+  await ui.press({ key: 'git-add-src/retry.ts' })
+  await ui.press({ key: 'git-unstage-src/login.ts' })
+  await ui.press({ key: 'commit-draft' })
+  expect(runs.filter(r => r.argv[0] === 'diff').map(r => r.argv.join(' '))).toEqual(['diff --stat --cached', 'diff --cached'])
+  expect(asked).not.toContain('New, untracked files')
+  await ui.press({ key: 'git-commit' })
+  expect(ran()).toEqual(['add -A -- src/retry.ts', 'reset -q -- src/login.ts', 'commit -F -'])
+
+  // with an upstream, Push is a plain push; what git printed shows above the cards
+  runs.length = 0
+  await ui.press({ key: 'git-push' })
+  expect(ran()).toEqual(['push'])
+  expect((await ui.find({ type: 'Box', key: 'git-output' }))?.text).toMatch(/✓ git push.*\[new branch\] main -> main/s)
+
+  // a destructive action takes two presses
+  status = '## main...origin/main\n M src/login.ts\n'
+  await ui.press({ key: 'git-tab-refresh' })
+  runs.length = 0
+  await ui.press({ key: 'git-discard-src/login.ts' })
+  expect(ran()).toEqual([])
+  expect((await ui.find({ type: 'Box', key: 'git-changes' }))?.text).toContain('↺ discard: press again')
+  await ui.press({ key: 'git-discard-src/login.ts' })
+  expect(ran()).toEqual(['restore -- src/login.ts'])
+
+  runs.length = 0
+  await ui.press({ key: 'git-stash' })
+  await ui.press({ key: 'git-pop-stash@{0}' })
+  await ui.press({ key: 'git-switch-feature' })
+  await ui.press({ key: 'git-merge-feature' })
+  await ui.input({ key: 'git-new-branch', text: ' fix/retry ' })
+  await ui.press({ key: 'git-undo-commit' })
+  await ui.press({ key: 'git-undo-commit' })
+  expect(ran()).toEqual(['stash push -u', 'stash pop stash@{0}', 'switch feature', 'merge --no-edit feature', 'switch -c fix/retry', 'reset --soft HEAD~1'])
 
   expect(cleanCommit('Here is the commit message:\n\nfeat: x')).toBe('feat: x')
   expect(commitPrompt({ summary: '', prompt: '', stat: '', diff: '', untracked: [] })).toBe('The diff (may be cut):\n(none)')
+  expect(stashesOf('stash@{0}\tWIP on main: x\nstash@{1}\tOn dev: y\n')).toEqual([
+    { ref: 'stash@{0}', text: 'WIP on main: x' },
+    { ref: 'stash@{1}', text: 'On dev: y' },
+  ])
   await ui.unmount()
+  const cli = await $.ui.mount({ plugin: 'status-panel', surface: 'terminal', ...PANE }) // the tab stays open, and draws in the terminal
+  expect((await cli.find({ type: 'Box', key: 'git-head' }))?.text).toMatch(/⎇ main/)
+  await cli.unmount()
 })
 
 test('Snippets saves what the prompt box holds, per folder, and puts a saved one back in the box', async ($, on) => {
