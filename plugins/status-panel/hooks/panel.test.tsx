@@ -898,7 +898,7 @@ test('outside a repo the Git tab inits one, or clones one into an empty folder',
   })
   const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
   await ui.press({ key: 'tab-git' })
-  expect(await ui.find({ type: 'Text', text: /is not in a git repository/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /This folder is not a git repository/ })).toBeDefined()
   await ui.input({ key: 'git-clone', text: ' git@github.com:o/r.git ' })
   expect(removed).toEqual(['/w/.DS_Store']) // or git would call the folder not empty
   expect(runs).toEqual(['clone -- git@github.com:o/r.git .'])
