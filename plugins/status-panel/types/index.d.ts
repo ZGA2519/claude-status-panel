@@ -62,6 +62,27 @@ export type Stats = {
   byRead?: Record<string, number>
   /** Per file: times edited or written, and the lines those changed. */
   byWrite?: Record<string, { n: number; adds: number; dels: number }>
+  /** The three longest tool calls of the session, longest first. Absent in a session started before 0.25. */
+  slowest?: { tool: string; summary: string; ms: number }[]
+}
+
+/** The live context window and the plan's rate-limit windows, from `session.measure` (`$.session.usage()`). */
+export type Usage = {
+  /** Input tokens of the last response; absent before the first one, or just after a compaction. */
+  tokens?: number
+  window: number
+  percent?: number
+  /** `five_hour`, `seven_day` or `spend_limit`, each with how much is used; empty off a subscription. */
+  limits: { kind: string; percentUsed: number; resetsAt?: string }[]
+}
+
+/** `git status --porcelain=v1 -b` of the working directory; null when it is not a repo. */
+export type GitStatus = {
+  branch: string
+  ahead: number
+  behind: number
+  /** `code` is porcelain's two-letter XY status (`M `, ` M`, `??`, `R `…). */
+  files: { code: string; path: string }[]
 }
 
 /** One memory as fornix's `select` returns it. */
@@ -126,6 +147,8 @@ declare module 'claude-code' {
       fornixServers: FornixServer[]
       fornixSearch: Record<string, FornixSearch>
       account: Account | null
+      usage: Usage | null
+      git: GitStatus | null
     }
   }
 }

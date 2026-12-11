@@ -1,4 +1,4 @@
-import type { Account, Call, FornixServer, Section } from '../types'
+import type { Account, Call, FornixServer, GitStatus, Prompt, Section, SessionSummary, Stats, Usage } from '../types'
 
 // ponytail: per-section caps keep $.state small; raise if a panel needs more
 const MAX_LINES = 150
@@ -142,12 +142,20 @@ export function mcpRows(r: { content: { text?: string }[]; structuredContent?: u
   })
 }
 
-/** Every word of `query` appears somewhere in the call: tool, file/command, stats, status or its bodies. */
+/** The Activity filter Statistics' Failed row applies: failed and denied calls only. */
+export const FAILED_FILTER = 'is:failed'
+
+/** Every word of `query` appears somewhere in the call: tool, file/command, stats, status or its bodies;
+ *  `is:failed` keeps the calls that failed or were denied. */
 export function matches(call: Call, query: string): boolean {
   const hay = [call.tool, prettyTool(call.tool), call.summary, call.stat ?? '', call.status, ...call.sections.map(s => s.source)]
     .join('\n')
     .toLowerCase()
-  return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => hay.includes(word))
+  return query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .every(word => (word === FAILED_FILTER ? call.status === 'error' : hay.includes(word)))
 }
 
 /** `mcp__server__tool` → `server · tool`; built-ins unchanged. */
@@ -160,7 +168,70 @@ export function fmtDur(ms: number): string {
   return m < 60 ? `${m}m ${Math.floor((ms % 60_000) / 1000)}s` : `${Math.floor(m / 60)}h ${m % 60}m`
 }
 
-export const fmtNum = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n))
+const one = (n: number) => n.toFixed(1).replace(/\.0$/, '')
+export const fmtNum = (n: number) => (n >= 1e6 ? `${one(n / 1e6)}M` : n >= 1e3 ? `${one(n / 1e3)}k` : String(n))
+
+/** `git status --porcelain=v1 -b`: the `##` branch line, then one `XY path` line per changed file. */
+export function gitStatusOf(stdout: string): GitStatus {
+  const [head = '', ...rest] = stdout.split('\n')
+  const m = /^## (?:No commits yet on |Initial commit on )?(.+?)(?:\.\.\.\S+)?(?: \[(.*)\])?$/.exec(head)
+  const track = m?.[2] ?? ''
+  return {
+    branch: m?.[1] ?? '?',
+    ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0),
+    behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0),
+    files: rest.filter(l => l.length > 3).map(l => ({ code: l.slice(0, 2), path: l.slice(3) })),
+  }
+}
+
+const LIMITS: Record<string, string> = { five_hour: '5-hour limit', seven_day: 'Weekly limit', spend_limit: 'Spend limit' }
+export const limitLabel = (kind: string) => LIMITS[kind] ?? kind.replace(/_/g, ' ')
+
+/** The context meter's text: `71% context · 142k / 200k`, or the window alone before the first response. */
+export const contextLine = (u: Usage) =>
+  u.percent === undefined || u.tokens === undefined ? `context · ${fmtNum(u.window)} window` : `${u.percent}% context · ${fmtNum(u.tokens)} / ${fmtNum(u.window)}`
+
+/** The session as Markdown for the Copy report button: summary, statistics, then the kept tool calls per prompt. */
+export function sessionMarkdown(s: {
+  where: string
+  model: string
+  summary: SessionSummary
+  stats: Stats
+  prompts: Prompt[]
+  calls: Call[]
+  usage: Usage | null
+  git: GitStatus | null
+  now: number
+}): string {
+  const st = s.stats
+  const writes = Object.entries(st.byWrite ?? {})
+  const facts = [
+    `Tool calls: ${st.calls}${st.failed ? ` (${st.failed} failed)` : ''}${st.calls ? `, ${fmtDur(st.ms)} in all` : ''}`,
+    `Lines: +${st.adds} −${st.dels}`,
+    `Files read: ${Object.keys(st.byRead ?? {}).length}, written: ${writes.length}`,
+    ...writes.map(([path, w]) => `  - \`${path}\` ×${w.n} (+${w.adds} −${w.dels})`),
+    `Tokens: ${fmtNum(st.tokensIn)} in, ${fmtNum(st.tokensOut)} out`,
+    s.usage ? `Context: ${contextLine(s.usage)}` : '',
+    s.git ? `Git: ${s.git.branch}, ${s.git.files.length} changed file${s.git.files.length === 1 ? '' : 's'}` : '',
+    st.startedAt ? `Session age: ${fmtDur(s.now - st.startedAt)}` : '',
+  ].filter(Boolean)
+  const mark = { done: '✓', error: '✕', running: '…' } as const
+  const line = (c: Call) =>
+    `- ${mark[c.status]} ${prettyTool(c.tool)}${c.summary ? ` \`${c.summary.replace(/`/g, "'")}\`` : ''}` +
+    `${c.adds !== undefined ? ` +${c.adds} −${c.dels ?? 0}` : ''}${c.ms !== undefined ? ` (${fmtDur(c.ms)})` : ''}`
+  const groups = [
+    ...s.prompts.map(p => ({ title: `Prompt ${p.n}: “${p.text.split('\n')[0]}”`, tasks: s.calls.filter(c => c.promptId === p.id) })),
+    { title: 'Earlier activity', tasks: s.calls.filter(c => !c.promptId || !s.prompts.some(p => p.id === c.promptId)) },
+  ].filter(g => g.tasks.length)
+  return [
+    `# Claude Code session · ${s.where}`,
+    s.model,
+    `## Summary\n\n${s.summary.text || '(none yet)'}`,
+    `## Statistics\n\n${facts.map(f => (f.startsWith('  ') ? f : `- ${f}`)).join('\n')}`,
+    `## Activity (the newest ${s.calls.length} tool calls)`,
+    ...groups.map(g => `### ${g.title}\n\n${[...g.tasks].reverse().map(line).join('\n')}`),
+  ].join('\n\n') + '\n'
+}
 
 const str = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined)
 

@@ -11,12 +11,14 @@ A side panel for [Claude Code](https://claude.com/claude-code) that shows what t
 ## What the panel shows
 
 - **Mascot** of your choice that dances while Claude is working: click **🖼 Change mascot** and pick any GIF (it plays on desktop and becomes coloured block art in the terminal). None is bundled, so the slot stays blank until you pick one; **✕ Remove** clears it.
-- **Working directory**, clickable to open it in Finder.
-- **Signed in as** – how Claude Code is logged in (Claude account and its email, OAuth token, API key and where it comes from, or a cloud provider) and the plan (Claude Pro / Max / Team / Enterprise, or pay-as-you-go API), read from `claude auth status`; ↻ re-checks it.
+- **Context meter** under the model: how full the context window is (`71% context · 142k / 200k`), green, then amber from 60%, red from 80%, where a **Compact** button appears between turns.
+- **Working directory**, clickable to open it in Finder, with its **git** branch, commits ahead/behind, and how many files are changed or untracked (click to list them). It re-reads after each edit, write or command and at the end of each turn; ↻ re-checks it.
+- **Signed in as** – how Claude Code is logged in (Claude account and its email, OAuth token, API key and where it comes from, or a cloud provider) and the plan (Claude Pro / Max / Team / Enterprise, or pay-as-you-go API), read from `claude auth status`; ↻ re-checks it. On a subscription, the plan's usage limits too (5-hour and weekly: how much is used and when it resets).
+- **A notification when a long turn ends** (a minute or more): *Done after 4m 12s · “your prompt”*, through your usual notification channel. Interrupting a turn sends none.
 - Four tabs:
-  - **Summary** – a short running summary of the session, rewritten after each prompt (↻ Refresh to redo it now).
-  - **Statistics** – files read and written, tool calls (click a tile to list each file or tool and how many times), lines added/removed, failures, tool time, top tools, prompts, tokens, session age.
-  - **Activity** – every tool call grouped by prompt (newest first): file reads with line numbers, edits as coloured diffs, command and tool output pretty-printed. Search box, **Load more** for earlier prompts, and each prompt heading scrolls the chat back to where it was sent.
+  - **Summary** – a short running summary of the session, rewritten after each prompt (↻ Refresh to redo it now). **⧉ Copy report** puts the whole session on the clipboard as Markdown (summary, statistics, files written, and the kept tool calls per prompt); where a surface has no clipboard it is saved as `~/claude-session-<time>.md`.
+  - **Statistics** – files read and written, tool calls (click a tile to list each file or tool and how many times), lines added/removed, failures (click to see just the failed calls in Activity), tool time, top tools, the three slowest calls, prompts, tokens, session age.
+  - **Activity** – every tool call grouped by prompt (newest first): file reads with line numbers, edits as coloured diffs, command and tool output pretty-printed. Search box (`is:failed` keeps only failed calls), **Load more** for earlier prompts, and each prompt heading scrolls the chat back to where it was sent.
   - **Fornix** – one card per [fornix](https://github.com/ZGA2519/fornix) project-memory MCP server in the working directory's `.mcp.json` (`fornix`, or `fornix-<repo>` per repo in a folder over several), plus any whose tools the session calls: connected or not, memories per scope, top tags, the newest memories, and how many memories this session recalled and wrote (↻ Refresh to re-read). **Off / Read-only / Full / Detail** switch that server's sync by writing or removing its `.sync-on` flag (Off skips `/context-stop-sync`'s final flush, and says so). **Detail** is fornix's detail mode, full sync plus every prompt and tool call logged to the `detail` scope; the card shows how many actions are logged, or that nothing is because fornix logs only a repo opened on its own, not a `fornix-<repo>` store in a folder over several, and each card has a search box over that server's memories. With no server set up, **Init fornix** runs `uvx fornix setup -y` in the working directory, and **Set root** runs `.fornix/setup.sh --set-root` there for a folder over several repos.
 
 ## Progress band
@@ -66,6 +68,7 @@ Update later with `claude plugin update status-panel@claude-status-panel`, then 
 - A recent Claude Code (built against 2.1.29x). The plugin uses Claude Code's function-hooks API, which is in early access and can change between releases.
 - **🖼 Change mascot**: macOS (it opens the macOS file dialog), `python3`, and `ffmpeg` (`brew install ffmpeg`).
 - **Open working directory in Finder**: macOS.
+- **Git line**: `git` on the PATH; outside a repository the line is hidden.
 - **Summary tab**: one small Haiku request on your own Claude account after each prompt (the previous summary, your latest prompt, one line per tool call, and Claude's reply cut to 4,000 characters). Nothing is sent anywhere else; everything the panel records stays in your local session.
 
 ## Mascot

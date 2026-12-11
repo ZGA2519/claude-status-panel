@@ -1,8 +1,24 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, McpToolResult, Register } from 'claude-code'
 
-import type { Account, Call, FornixMemory, FornixSearch, FornixServer, MascotAssets, Prompt, SessionSummary, Stats, Tab } from '../types'
-import { accountLines, accountOf, describe, fmtDur, fmtNum, matches, mcpRows, prettyTool, rel, syncModeOf } from './format'
+import type { Account, Call, FornixMemory, FornixSearch, FornixServer, MascotAssets, Prompt, SessionSummary, Stats, Tab, Usage } from '../types'
+import {
+  accountLines,
+  accountOf,
+  contextLine,
+  describe,
+  FAILED_FILTER,
+  fmtDur,
+  fmtNum,
+  gitStatusOf,
+  limitLabel,
+  matches,
+  mcpRows,
+  prettyTool,
+  rel,
+  sessionMarkdown,
+  syncModeOf,
+} from './format'
 import { emojiOf, iconFor, svgOf } from './icons'
 import type { IconKey } from './icons'
 import { BUILD_MASCOT_PY } from './build-mascot-script'
@@ -29,12 +45,19 @@ const beat = atom({ plugin: 'status-panel', key: 'beat' } as const, 0) // the CL
 const fornix = atom({ plugin: 'status-panel', key: 'fornixServers' } as const, [])
 const fornixSearch = atom({ plugin: 'status-panel', key: 'fornixSearch' } as const, {})
 const account = atom({ plugin: 'status-panel', key: 'account' } as const, null)
+const usage = atom({ plugin: 'status-panel', key: 'usage' } as const, null)
+const git = atom({ plugin: 'status-panel', key: 'git' } as const, null)
 
 const TINT = { running: 'warning', done: 'success', error: 'error' } as const
 const BADGE = { running: '● RUNNING', done: '✓ DONE', error: '✕ FAILED' } as const
 // fornix servers: `fornix` for a repo of its own, `fornix-<repo>` per repo in a folder over several
 const FORNIX_NAME = /^fornix(?:-[\w.-]+)?$/
 const FORNIX_TOOL = /^mcp__(fornix(?:-[\w.-]+)?)__(\w+)$/
+// tools that can change what git sees; each re-reads the Git line after it runs
+const GIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'Bash'])
+// ponytail: one fixed threshold; make it a userConfig option if a minute is wrong for someone
+const LONG_TURN_MS = 60_000
+const CONTEXT_WARN = 80 // percent of the window from which the meter turns red and offers Compact
 
 // CLI mascot: the render hook says whether the text mascot is on screen and whether to dance; a timer steps the beat.
 let isTextMascotShown = false
@@ -189,6 +212,27 @@ async function readAccount($: EngineInterface): Promise<void> {
   await update($, account, () => found)
 }
 
+/** The working directory's `git status`; null outside a repo. A call while one runs makes that one read again. */
+let gitRun: Promise<void> | undefined
+let isGitStale = false
+const checkGit = ($: EngineInterface): Promise<void> => {
+  isGitStale = true
+  return (gitRun ??= (async () => {
+    while (isGitStale) {
+      isGitStale = false
+      const r = await $.process.run(['git', 'status', '--porcelain=v1', '-b'], { timeoutMs: 10_000 }).catch(() => undefined)
+      await update($, git, () => (r?.exitCode === 0 ? gitStatusOf(r.stdout) : null))
+    }
+  })().finally(() => (gitRun = undefined)))
+}
+
+const usageOf = (context: { tokens?: number; window: number; percent?: number }, limits: Usage['limits']): Usage => ({
+  tokens: context.tokens,
+  window: context.window,
+  percent: context.percent,
+  limits: limits.map(l => ({ kind: l.kind, percentUsed: l.percentUsed, resetsAt: l.resetsAt })),
+})
+
 /** Re-read every fornix server: the configured ones and any whose tools were called. One check at a time. */
 let checking: Promise<void> | undefined
 const checkFornix = ($: EngineInterface) => (checking ??= readFornix($).finally(() => (checking = undefined)))
@@ -217,7 +261,7 @@ async function summarize($: EngineInterface): Promise<void> {
     await update($, summary, s => ({ ...s, isUpdating: true, error: undefined }))
     const [prev, ps, list] = await Promise.all([read($, summary), read($, prompts), read($, calls)])
     const p = ps[ps.length - 1]
-    const tasks = (p ? list.filter(c => c.promptId === p.id) : list).slice(0, 25)
+    const tasks = (p ? list.filter(c => c.promptId === p.id) : list).slice(0, 25).reverse() // the newest 25, oldest first
     const steps = tasks.map(c => `${c.status === 'error' ? 'failed' : 'ok'}: ${prettyTool(c.tool)} ${c.summary}`.slice(0, 160)).join('\n')
     const prompt = [
       `Current summary:\n${prev.text || '(none yet: this is the first one)'}`,
@@ -265,6 +309,11 @@ export const register: Register = on => {
     void $.ui.open({ id: PANE, title: 'Status' })
     void checkFornix($)
     void readAccount($)
+    void checkGit($)
+    void $.session
+      .usage()
+      .then(u => update($, usage, () => usageOf(u.context, u.rateLimits)))
+      .catch(() => {})
 
     return next(e)
   })
@@ -276,6 +325,8 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
+    // a subagent's turn is not a prompt: it would steal currentPrompt and leave isWorking stuck on
+    if (e.agentId !== undefined) return next(e)
     await update($, working, () => true)
     const text = e.text.trim()
     if (text) {
@@ -308,6 +359,14 @@ export const register: Register = on => {
       lastAnswer = e.answer
       isSummaryDue = true
       void checkFornix($) // the turn may have flipped the sync flag
+      void checkGit($)
+      // a long turn tells someone who looked away; an interrupt needs no news, its person is here
+      const ended = { answer: 'Done', error: 'Stopped on an error', refusal: 'Stopped: the model refused' } as const
+      if (e.durationMs >= LONG_TURN_MS && e.reason !== 'aborted') {
+        const p = (await read($, prompts)).at(-1)
+        const text = `${ended[e.reason]} after ${fmtDur(e.durationMs)}${p ? ` · “${p.text.slice(0, 80).split('\n')[0]}”` : ''}`
+        void $.ui.notify(text, { title: 'Claude', key: 'turn-done' }).catch(() => {})
+      }
     }
     const u = e.usage
     if (u) {
@@ -336,6 +395,7 @@ export const register: Register = on => {
       await update($, fornix, tally(server, hits, op === 'write' ? 1 : 0))
       void checkFornix($)
     }
+    if (GIT_TOOLS.has(name)) void checkGit($)
     // per file, relative to the working directory: reads, and edits/writes with the lines they changed
     const path = !isError && 'file_path' in input ? rel(String(input.file_path), cwd) : ''
     const isRead = path !== '' && name === 'Read'
@@ -355,11 +415,19 @@ export const register: Register = on => {
         byTool: { ...s.byTool, [name]: (s.byTool[name] ?? 0) + 1 },
         byRead: isRead ? { ...reads, [path]: (reads[path] ?? 0) + 1 } : reads,
         byWrite: isWrite ? { ...writes, [path]: { n: was.n + 1, adds: was.adds + (done.adds ?? 0), dels: was.dels + (done.dels ?? 0) } } : writes,
+        slowest: [...(s.slowest ?? []), { tool: name, summary: done.summary.slice(0, 80), ms }].sort((a, b) => b.ms - a.ms).slice(0, 3),
       }
     })
 
     return res
   }).catch(($, e, next) => next(e)) // ponytail: an observer never blocks a tool; next(e) replays if already run
+
+  // the context window's fill and the plan's rate limits, as the status line has them
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('context') || e.changed.includes('rateLimits')) await update($, usage, () => usageOf(e.context, e.rateLimits))
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   // the search box (search-box.tsx) posts { type: 'search', text } or { type: 'clear' }
   on('ui.message', { requestId: PANE }, async ($, e) => {
@@ -404,6 +472,8 @@ export const register: Register = on => {
     const servers = await read($, fornix)
     const found = await read($, fornixSearch)
     const acct = await read($, account)
+    const use = await read($, usage)
+    const repo = await read($, git)
     await read($, mascotRev) // redraw when a mascot is uploaded or reset
     const pet = custom ?? DEFAULT_MASCOT // undefined: no mascot until one is picked
     const lim = await read($, limit)
@@ -571,6 +641,27 @@ export const register: Register = on => {
       const ran = await $.process.run(['open', cwd]).catch(() => undefined)
       void $.ui.toast(ran?.exitCode === 0 ? `Opened ${home} in Finder` : `Could not open ${home}`)
     }
+    const compactNow = async () => {
+      const r = await $.session.compact().catch(err => ({ skip: errText(err) }))
+      if ('skip' in r && r.skip) void $.ui.toast(`Could not compact: ${String(r.skip)}`)
+    }
+    // Statistics' Failed row: Activity, filtered to failed and denied calls across every prompt kept
+    const showFailed = async () => {
+      await update($, draft, () => FAILED_FILTER)
+      await update($, query, () => FAILED_FILTER)
+      await update($, limit, () => promptList.length + 1)
+      await setTab('activity')
+    }
+    // the whole session as Markdown on the clipboard; a surface with no clipboard gets a file in the home folder
+    const copyReport = async () => {
+      const [ps, sm2, all, st2, u, g, at] = await Promise.all([read($, prompts), read($, summary), read($, calls), read($, stats), read($, usage), read($, git), $.clock.now()])
+      const text = sessionMarkdown({ where: home, model, summary: sm2, stats: st2, prompts: ps, calls: all, usage: u, git: g, now: at })
+      const copied = await $.ui.copy({ text, surface: e.surface }).catch(err => ({ isCopied: false as const, reason: errText(err) }))
+      if (copied.isCopied) return void $.ui.toast('Session report copied as Markdown')
+      const file = `${(await $.env.get('HOME')) ?? cwd}/claude-session-${new Date(at).toISOString().slice(0, 16).replace(/[:T]/g, '-')}.md`
+      const saved = await $.fs.write(file, text).then(() => true, () => false)
+      void $.ui.toast(saved ? `No clipboard here: saved the report to ${file.replace(/^\/(Users|home)\/[^/]+/, '~')}` : 'Could not copy or save the report')
+    }
     const resetMascot = async () => {
       await $.store.delete('mascot')
       custom = undefined
@@ -633,6 +724,11 @@ export const register: Register = on => {
     )
 
     const net = st.adds - st.dels
+    const ctxCells = Math.min(10, Math.round((use?.percent ?? 0) / 10))
+    const ctxTint = (use?.percent ?? 0) >= CONTEXT_WARN ? 'error' : (use?.percent ?? 0) >= 60 ? 'warning' : 'success'
+    const isGitOpen = pins.includes('git-files')
+    const changed = repo?.files.filter(f => f.code !== '??').length ?? 0
+    const untracked = (repo?.files.length ?? 0) - changed
     const statsView = (
       <Box flexDirection="column" gap={1}>
         {countCard('stats-read', 'read', 'FILES READ', Object.keys(byRead).length, Object.entries(byRead).map(([name, n]) => ({ name, n })))}
@@ -661,9 +757,12 @@ export const register: Register = on => {
           row(
             'Failed',
             st.failed ? (
-              <Text bold color="error">
-                {st.failed} of {st.calls} ({Math.round((st.failed / st.calls) * 100)}%)
-              </Text>
+              <Button key="stats-failed" plain onPress={showFailed}>
+                <Text bold color="error">
+                  {st.failed} of {st.calls} ({Math.round((st.failed / st.calls) * 100)}%)
+                </Text>
+                <Text dimColor> ↗</Text>
+              </Button>
             ) : (
               '0'
             ),
@@ -675,6 +774,17 @@ export const register: Register = on => {
             <Text dimColor>Most used</Text>
             {counts('most', toolRows, 3)}
           </Box>,
+          (st.slowest ?? []).length > 0 && (
+            <Box key="slowest" flexDirection="column" marginTop={1}>
+              <Text dimColor>Slowest</Text>
+              {(st.slowest ?? []).map((x, i) => (
+                <Box key={`slow-${i}`} flexDirection="row" justifyContent="space-between" gap={2}>
+                  <Text wrap="truncate-end">{`${prettyTool(x.tool)} ${x.summary}`.trim()}</Text>
+                  <Text bold>⏱ {fmtDur(x.ms)}</Text>
+                </Box>
+              ))}
+            </Box>
+          ),
         ])}
         {card('stats-session', 'terminal', 'SESSION', [
           row('Prompts', String(turns)),
@@ -757,6 +867,9 @@ export const register: Register = on => {
               {sm.isUpdating ? '↻ updating…' : sm.prompt ? `after prompt ${sm.prompt} · ${fmtDur(Math.max(0, now - sm.updatedAt))} ago` : ''}
             </Text>
           </Box>
+          <Button key="export" plain onPress={copyReport}>
+            <Text color="suggestion">⧉ Copy report</Text>
+          </Button>
           <Button key="summary-refresh" plain onPress={() => summarize($)}>
             <Text color="suggestion">↻ Refresh</Text>
           </Button>
@@ -937,6 +1050,20 @@ export const register: Register = on => {
             </Text>
             {isBusy ? <Text color="claude">♪ working…</Text> : <Text dimColor>idle · waiting for you</Text>}
             <Text dimColor>{model}</Text>
+            {use && (
+              <Box key="context" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+                <Text color={ctxTint}>
+                  {'█'.repeat(ctxCells)}
+                  <Text dimColor>{'░'.repeat(10 - ctxCells)}</Text>
+                </Text>
+                <Text color={ctxTint}>{contextLine(use)}</Text>
+                {(use.percent ?? 0) >= CONTEXT_WARN && !isBusy && (
+                  <Button key="compact" plain onPress={compactNow}>
+                    <Text color="suggestion">Compact</Text>
+                  </Button>
+                )}
+              </Box>
+            )}
           </Box>
           {/* the mascot controls sit at the card's right edge */}
           <Box flexDirection="column" alignItems="flex-end" alignSelf="flex-start" flexShrink={0}>
@@ -964,6 +1091,32 @@ export const register: Register = on => {
             </Text>
             <Text dimColor> ↗</Text>
           </Button>
+          {repo && (
+            <Box key="git" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+              <Text color="claude">⎇ {repo.branch}</Text>
+              {repo.ahead > 0 && <Text color="success">↑{repo.ahead}</Text>}
+              {repo.behind > 0 && <Text color="warning">↓{repo.behind}</Text>}
+              {repo.files.length === 0 ? (
+                <Text dimColor>· clean</Text>
+              ) : (
+                <Button key="git-toggle" plain dimColor={!isGitOpen} onPress={() => toggle('git-files')}>
+                  {`· ${[changed && `${changed} changed`, untracked && `${untracked} untracked`].filter(Boolean).join(' · ')} ${isGitOpen ? '▾' : '▸'}`}
+                </Button>
+              )}
+              <Box flexGrow={1} />
+              <Button key="git-refresh" plain onPress={() => checkGit($)}>
+                <Text color="suggestion">↻</Text>
+              </Button>
+            </Box>
+          )}
+          {repo && isGitOpen &&
+            repo.files.slice(0, 20).map(f => (
+              <Box key={`git-${f.path}`} flexDirection="row" gap={1}>
+                <Text color={f.code === '??' ? 'warning' : f.code.includes('D') ? 'error' : 'success'}>{f.code.replace(/ /g, '·')}</Text>
+                <Text wrap="truncate-start">{f.path}</Text>
+              </Box>
+            ))}
+          {repo && isGitOpen && repo.files.length > 20 && <Text dimColor>… {repo.files.length - 20} more</Text>}
         </Box>
 
         <Box key="account" flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={1}>
@@ -986,6 +1139,19 @@ export const register: Register = on => {
                 <Text dimColor>Plan </Text>
                 {accountLines(acct).plan}
               </Text>
+              {use?.limits.map(l => (
+                <Box key={`limit-${l.kind}`} flexDirection="row" justifyContent="space-between" gap={2}>
+                  <Text dimColor>{limitLabel(l.kind)}</Text>
+                  <Text>
+                    <Text bold color={l.percentUsed >= CONTEXT_WARN ? 'error' : l.percentUsed >= 60 ? 'warning' : undefined}>
+                      {l.percentUsed}% used
+                    </Text>
+                    {l.resetsAt && Number.isFinite(Date.parse(l.resetsAt)) ? (
+                      <Text dimColor> · resets in {fmtDur(Math.max(0, Date.parse(l.resetsAt) - now))}</Text>
+                    ) : null}
+                  </Text>
+                </Box>
+              ))}
             </Box>
           ) : (
             <Text dimColor italic>

@@ -2,5 +2,8 @@
   "name": "progress-band",
   "version": "0.2.0",
   "description": "Loading bar above the prompt showing overall task-list progress",
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "phuripatk"
+  }
 }
