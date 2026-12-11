@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, McpToolResult, Register } from 'claude-code'
 
-import type { Account, Call, FornixMemory, FornixSearch, FornixServer, HistoryEntry, MascotAssets, Prompt, SessionSummary, Stats, Tab, Usage } from '../types'
+import type { Account, BgTask, Call, FornixMemory, FornixSearch, FornixServer, HistoryEntry, MascotAssets, Prompt, SessionSummary, Stats, Tab, Usage } from '../types'
 import {
   accountLines,
   accountOf,
@@ -23,6 +23,7 @@ import {
   rel,
   sessionMarkdown,
   syncModeOf,
+  taskNotificationOf,
   untrackedDiff,
 } from './format'
 import { emojiOf, iconFor, svgOf } from './icons'
@@ -60,6 +61,7 @@ const history = atom({ plugin: 'status-panel', key: 'history' } as const, [])
 const commitDraft = atom({ plugin: 'status-panel', key: 'commitDraft' } as const, null)
 const snippets = atom({ plugin: 'status-panel', key: 'snippets' } as const, [])
 const isCompact = atom({ plugin: 'status-panel', key: 'isCompact' } as const, false)
+const tasks = atom({ plugin: 'status-panel', key: 'tasks' } as const, [])
 
 const TINT = { running: 'warning', done: 'success', error: 'error' } as const
 const BADGE = { running: '● RUNNING', done: '✓ DONE', error: '✕ FAILED' } as const
@@ -75,6 +77,8 @@ const WAIT_NOTIFY_MS = 30_000 // how long the session waits on the person before
 const LIMIT_ALERTS = [95, 80] as const // percent of a plan limit at which one notification goes out, each once per window
 const HISTORY_KEEP = 20 // past sessions the History tab keeps, across folders
 const SNIPPETS_KEEP = 30 // saved prompts per folder
+const TASKS_KEEP = 50 // subagents and background commands the Agents tab keeps
+const ENDED = new Set<BgTask['status']>(['completed', 'failed', 'killed'])
 const COMMIT_SYSTEM =
   'You write git commit messages in Conventional Commits form: a subject line under 72 characters, ' +
   '`type(scope): summary` in the imperative, then a blank line and 2 to 5 short bullets on what changed and why. ' +
@@ -327,6 +331,42 @@ async function editSnippets($: EngineInterface, fn?: (list: string[]) => string[
   await update($, snippets, () => list)
 }
 
+/** Add or change one task of the Agents tab; `fn` gets the task as kept (undefined when new) and returns it, or undefined to leave it. */
+const putTask = ($: EngineInterface, id: string, fn: (t: BgTask | undefined) => BgTask | undefined) =>
+  update($, tasks, list => {
+    const was = list.find(t => t.id === id)
+    const next = fn(was)
+    if (!next) return list
+    return was ? list.map(t => (t.id === id ? next : t)) : [next, ...list].slice(0, TASKS_KEEP)
+  })
+
+/** How a task ended, from a notification's status word or a turn's end. */
+const endedAs = (status: string): BgTask['status'] => (status === 'failed' || status === 'killed' ? status : 'completed')
+
+/** The engine's own view of the session's agents: status, progress, tokens, model; agents the panel did not see start are added. */
+async function refreshAgents($: EngineInterface): Promise<void> {
+  const [found, now] = await Promise.all([$.agent.list(), $.clock.now()])
+  for (const a of found) {
+    await putTask($, a.id, was => ({
+      id: a.id,
+      kind: 'agent',
+      title: was?.title || a.description || a.name || a.type,
+      type: a.type,
+      status: a.status,
+      isBackground: was?.isBackground ?? false,
+      startedAt: was?.startedAt ?? a.startTime,
+      endedAt: ENDED.has(a.status) ? (was?.endedAt ?? now) : undefined,
+      label: a.label && a.label !== a.description ? a.label : was?.label,
+      tokens: a.tokenCount,
+      model: a.model ?? was?.model,
+      parentId: a.parentId,
+    }))
+  }
+}
+
+// a task's notification starts a turn of its own once the session is idle: that turn is no prompt of the person's
+let isNotificationTurn = false
+
 /** Save this session to the History tab: a light entry in the shared list, its Markdown report beside it. */
 async function saveHistory($: EngineInterface): Promise<void> {
   const [id, cwd, ps, sm, st, all, u, g, at] = await Promise.all([
@@ -420,6 +460,10 @@ export const register: Register = on => {
     const saved = await $.store.get('mascot')
     $.clock.every(2000, () => {
       if (isSummaryDue && !isSummarizing) void summarize($)
+      // ponytail: one $.agent.list() every 2 s while an agent runs; slower if a session keeps dozens running
+      void read($, tasks)
+        .then(list => (list.some(t => t.kind === 'agent' && !ENDED.has(t.status)) ? refreshAgents($) : undefined))
+        .catch(() => {})
     })
     custom = isMascot(saved) ? saved : undefined
     const compact = await $.store.get('compactHeader')
@@ -450,9 +494,13 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     // a subagent's turn is not a prompt: it would steal currentPrompt and leave isWorking stuck on
-    if (e.agentId !== undefined) return next(e)
+    if (e.agentId !== undefined) {
+      await putTask($, e.agentId, t => t && { ...t, status: 'running', endedAt: undefined }) // a teammate woken again
+      return next(e)
+    }
     await update($, working, () => true)
-    const text = e.text.trim()
+    const text = isNotificationTurn ? '' : e.text.trim()
+    isNotificationTurn = false
     if (text) {
       const rowId = pendingRow || undefined
       rowlessPrompt = rowId ? '' : e.turnId
@@ -478,6 +526,13 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId !== undefined) {
+      const now = await $.clock.now()
+      // a teammate's turn ends with it idle, waiting for a message; a subagent's run ends there
+      await putTask($, e.agentId, t =>
+        t && (t.type === 'teammate' ? { ...t, status: 'idle' } : { ...t, status: e.reason === 'error' ? 'failed' : e.isAborted ? 'killed' : 'completed', endedAt: now }),
+      )
+    }
     if (e.agentId === undefined) {
       await update($, working, () => false)
       lastAnswer = e.answer
@@ -520,6 +575,28 @@ export const register: Register = on => {
       void checkFornix($)
     }
     if (GIT_TOOLS.has(name)) void checkGit($)
+    // a command run in the background (asked for, or moved there on its timeout) is a task until its notification
+    const bgId = !isError && name === 'Bash' ? (res.result as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId : undefined
+    const args = input as Record<string, unknown> // the fields read below, whichever tool's input this is
+    if (typeof bgId === 'string') {
+      const command = String(args.command ?? '')
+      await putTask($, bgId, was => ({
+        id: bgId,
+        kind: 'shell',
+        title: String(args.description ?? '') || command.split('\n')[0]!.slice(0, 120),
+        type: 'shell',
+        status: 'running',
+        isBackground: true,
+        startedAt: was?.startedAt ?? t0,
+        command,
+        parentId: agentId,
+      }))
+    }
+    if (!isError && (name === 'TaskStop' || name === 'KillShell')) {
+      const stopped = String(args.task_id ?? args.shell_id ?? '')
+      const at = await $.clock.now()
+      if (stopped) await putTask($, stopped, t => t && { ...t, status: 'killed', endedAt: t.endedAt ?? at })
+    }
     // per file, relative to the working directory: reads, and edits/writes with the lines they changed
     const path = !isError && 'file_path' in input ? rel(String(input.file_path), cwd) : ''
     const isRead = path !== '' && name === 'Read'
@@ -545,6 +622,40 @@ export const register: Register = on => {
 
     return res
   }).catch(($, e, next) => next(e)) // ponytail: an observer never blocks a tool; next(e) replays if already run
+
+  // Agents tab: each subagent from its spawn; its end comes with its turn.complete
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    const id = r.agentId
+    if (id) {
+      const now = await $.clock.now()
+      await putTask($, id, was => ({
+        id,
+        kind: 'agent',
+        title: e.description || e.name || e.subagentType,
+        type: e.isTeammate ? 'teammate' : e.subagentType,
+        status: 'running',
+        isBackground: e.background,
+        startedAt: was?.startedAt ?? now,
+        model: r.model,
+        parentId: e.parentAgentId,
+      }))
+    }
+
+    return r
+  }).catch(($, e, next) => next(e))
+
+  // a background task's notification: the task ended (or failed, or was stopped), with a line on how
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'task-notification') {
+      const found = taskNotificationOf(e.text)
+      const now = await $.clock.now()
+      if (found) await putTask($, found.id, t => t && { ...t, status: endedAs(found.status), endedAt: t.endedAt ?? now, label: found.summary ?? t.label })
+      if (e.turnId === undefined) isNotificationTurn = true // delivered into no running turn: it starts one
+    }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   // the context window's fill and the plan's rate limits, as the status line has them
   on('session.measure', async ($, e, next) => {
@@ -617,10 +728,9 @@ export const register: Register = on => {
       read($, query),
       read($, draft),
     ])
-    // older tabs: 'status' was Activity; Agents is gone; Statistics sits under the summary, Snippets beside History
+    // older tabs: 'status' was Activity; Statistics sits under the summary, Snippets beside History
     const stored = (await read($, tab)) as string
-    const view: Tab =
-      stored === 'status' ? 'activity' : stored === 'agents' || stored === 'stats' ? 'summary' : stored === 'snippets' ? 'history' : (stored as Tab)
+    const view: Tab = stored === 'status' ? 'activity' : stored === 'stats' ? 'summary' : stored === 'snippets' ? 'history' : (stored as Tab)
     const sm = await read($, summary)
     const servers = await read($, fornix)
     const found = await read($, fornixSearch)
@@ -634,6 +744,8 @@ export const register: Register = on => {
     const draftMsg = await read($, commitDraft)
     const snips = await read($, snippets)
     const compact = await read($, isCompact)
+    const taskList = await read($, tasks)
+    const runningTasks = taskList.filter(t => !ENDED.has(t.status))
     const sessionId = await $.session.id().catch(() => '') // only to leave this session out of History
     await read($, mascotRev) // redraw when a mascot is uploaded or reset
     const pet = custom ?? DEFAULT_MASCOT // undefined: no mascot until one is picked
@@ -771,6 +883,7 @@ export const register: Register = on => {
       list.length === 0 ? "Waiting for the agent's first tool call…" : shown.length === 0 ? `No tasks match “${q.trim()}”.` : ''
 
     const setTab = async (t: Tab) => {
+      if (t === 'agents') await refreshAgents($).catch(() => {})
       if (t === 'history') {
         await editSnippets($)
         // the stored list: sessions in other windows save to it too
@@ -787,6 +900,7 @@ export const register: Register = on => {
       <Box flexDirection="row" gap={1} flexWrap="wrap">
         {tabButton('summary', 'Summary')}
         {tabButton('activity', 'Activity')}
+        {tabButton('agents', runningTasks.length ? `Agents (${runningTasks.length})` : 'Agents')}
         {tabButton('fornix', servers.some(sv => sv.state === 'down') ? 'Fornix ✕' : servers.length > 1 ? `Fornix (${servers.length})` : 'Fornix')}
         {tabButton('history', 'History & Snippets')}
       </Box>
@@ -1371,6 +1485,99 @@ export const register: Register = on => {
       </Box>
     )
 
+    const TASK_BADGE: Record<BgTask['status'], [string, string]> = {
+      pending: ['warning', '… STARTING'],
+      running: ['warning', '● RUNNING'],
+      waiting: ['warning', '⏸ WAITING'],
+      idle: ['suggestion', '○ IDLE'],
+      completed: ['success', '✓ DONE'],
+      failed: ['error', '✕ FAILED'],
+      killed: ['error', '■ STOPPED'],
+    }
+    const taskTitle = (id: string) => taskList.find(t => t.id === id)?.title
+    const bgCard = (t: BgTask) => {
+      const id = `task-${t.id}`
+      const isOpen = pins.includes(id)
+      const [tint, badge] = TASK_BADGE[t.status]
+      const meta = [
+        t.type,
+        t.kind === 'agent' && t.isBackground ? 'background' : '',
+        fmtDur(Math.max(0, (t.endedAt ?? now) - t.startedAt)),
+        t.tokens ? `${fmtNum(t.tokens)} tokens` : '',
+        t.model ?? '',
+        t.parentId ? `from ${taskTitle(t.parentId) ?? 'a subagent'}` : '',
+      ].filter(Boolean)
+      return (
+        <Box
+          key={`${id}-card`}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={t.status === 'failed' ? 'error' : ENDED.has(t.status) ? undefined : 'warning'}
+          borderDimColor={ENDED.has(t.status) && t.status !== 'failed'}
+          paddingX={1}
+        >
+          <Box flexDirection="row" gap={1} alignItems="center">
+            {icon(t.kind === 'shell' ? 'terminal' : 'agent')}
+            <Box flexGrow={1} flexShrink={1}>
+              <Button key={id} plain onPress={() => toggle(id)}>
+                <Text bold wrap="truncate-end">
+                  {t.title}
+                </Text>
+                <Text dimColor> {isOpen ? '▾' : '▸'}</Text>
+              </Button>
+            </Box>
+            <Text backgroundColor={tint} color="inverseText" bold>
+              {` ${badge} `}
+            </Text>
+          </Box>
+          <Text dimColor wrap="truncate-end">
+            {meta.join(' · ')}
+          </Text>
+          {t.label && !isOpen && (
+            <Text wrap="truncate-end">{t.label.split('\n')[0]}</Text>
+          )}
+          {isOpen && (
+            <Box flexDirection="column" marginTop={1} gap={1}>
+              {t.label && <Text>{t.label}</Text>}
+              {t.command && <Code source={t.command} language="bash" />}
+              <Text dimColor>id {t.id}</Text>
+            </Box>
+          )}
+        </Box>
+      )
+    }
+    const finishedTasks = taskList.filter(t => ENDED.has(t.status))
+    const agentsView = (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="row" gap={1} alignItems="center">
+          {icon('agent')}
+          <Text bold>AGENTS</Text>
+          <Box flexGrow={1}>
+            <Text dimColor wrap="truncate-end">
+              {runningTasks.length} running · {finishedTasks.length} finished
+            </Text>
+          </Box>
+          <Button key="agents-refresh" plain onPress={() => refreshAgents($)}>
+            <Text color="suggestion">↻ Refresh</Text>
+          </Button>
+        </Box>
+        {taskList.length === 0 && (
+          <Box borderStyle="round" borderDimColor paddingX={1}>
+            <Text dimColor italic>
+              Subagents and commands Claude runs in the background show here, from start to finish.
+            </Text>
+          </Box>
+        )}
+        {runningTasks.map(bgCard)}
+        {finishedTasks.length > 0 && runningTasks.length > 0 && (
+          <Text dimColor bold>
+            FINISHED
+          </Text>
+        )}
+        {finishedTasks.map(bgCard)}
+      </Box>
+    )
+
     // what this folder keeps: the prompts saved to reuse, then the sessions before this one
     const historyView = (
       <Box flexDirection="column" gap={2}>
@@ -1604,7 +1811,7 @@ export const register: Register = on => {
 
         {tabBar}
 
-        {view === 'fornix' ? fornixView : view === 'activity' ? activityView : view === 'history' ? historyView : summaryView}
+        {view === 'fornix' ? fornixView : view === 'activity' ? activityView : view === 'history' ? historyView : view === 'agents' ? agentsView : summaryView}
       </Box>
     )
   })

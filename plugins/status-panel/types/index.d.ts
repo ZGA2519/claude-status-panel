@@ -146,7 +146,30 @@ export type Account = {
   checkedAt: number
 }
 
-export type Tab = 'summary' | 'activity' | 'fornix' | 'history'
+/** One task the session started: a subagent (the Agent tool, a teammate, a plugin's spawn) or a command run in the background. */
+export type BgTask = {
+  /** The agent's id (`$.agent.list()`, `turn.complete`'s agentId), or the shell's backgroundTaskId (TaskStop's task_id). */
+  id: string
+  kind: 'agent' | 'shell'
+  title: string
+  /** The agent type (`Explore`, `general-purpose`, `teammate`…); `shell` for a command. */
+  type: string
+  status: 'pending' | 'running' | 'waiting' | 'idle' | 'completed' | 'failed' | 'killed'
+  /** Started to run on its own while the turn went on (Agent's or Bash's run_in_background). */
+  isBackground: boolean
+  startedAt: number
+  endedAt?: number
+  /** What it is doing: an agent's latest progress summary, a finished task's notification summary. */
+  label?: string
+  /** A shell's command line. */
+  command?: string
+  tokens?: number
+  model?: string
+  /** The agent whose loop started it; absent for the main loop. */
+  parentId?: string
+}
+
+export type Tab = 'summary' | 'activity' | 'agents' | 'fornix' | 'history'
 
 declare module 'claude-code' {
   interface PluginState {
@@ -182,6 +205,8 @@ declare module 'claude-code' {
       snippets: string[]
       /** The header folded into one line; kept in $.store across sessions. */
       isCompact: boolean
+      /** Subagents and background commands this session started, newest first (the newest 50). */
+      tasks: BgTask[]
     }
   }
 }

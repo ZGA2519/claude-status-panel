@@ -345,3 +345,11 @@ export const cleanCommit = (text: string) =>
     .replace(/^```[\w-]*\n([\s\S]*?)\n```$/, '$1')
     .replace(/^(?:here(?:'s| is) (?:a|the) commit message:?\s*\n+)/i, '')
     .trim()
+
+/** A background task's `<task-notification>` (the message that says a subagent or command ended): its id, status and summary. */
+export function taskNotificationOf(text: string): { id: string; status: string; summary?: string } | undefined {
+  const tag = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1]?.trim()
+  const id = tag('task-id')
+  if (!id) return undefined
+  return { id, status: tag('status') ?? 'completed', summary: tag('summary') }
+}

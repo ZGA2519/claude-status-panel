@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { accountLines, accountOf, cleanCommit, commitPrompt, contextLine, describe, fmtNum, gitStatusOf, human, matches, mcpRows, patchToDiff, sessionMarkdown, syncModeOf } from './format'
+import { accountLines, accountOf, cleanCommit, commitPrompt, contextLine, describe, fmtNum, gitStatusOf, human, matches, mcpRows, patchToDiff, sessionMarkdown, syncModeOf, taskNotificationOf } from './format'
 import { DEFAULT_MASCOT, mascot, mascotText } from './mascot'
 import type { Call, MascotAssets } from '../types'
 
@@ -898,5 +898,65 @@ test('Compact folds the header into one line and stays folded', async ($, on) =>
   await ui.press({ key: 'header-expand' })
   expect(await ui.find({ type: 'Box', key: 'cwd' })).toBeDefined()
   expect(store.get('compactHeader')).toBe(false)
+  await ui.unmount()
+})
+
+test('the Agents tab follows each subagent and background command from start to finish', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  let n = 0
+  on('agent.spawn', () => ({ model: 'claude-haiku', agentId: `a${++n}` }))
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('prompt.submit', ($, e) => ({ text: e.text }))
+  on('tool.call', ($, e) =>
+    (e.tool === 'Bash'
+      ? { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' }, text: 'Command running in background with ID: b1' }
+      : { result: {}, text: 'ok' }) as never,
+  )
+  on('agent.list', () => ({
+    value: [
+      { id: 'a1', description: 'Find auth code', type: 'Explore', status: 'running', kind: 'local_agent', taskStatus: 'running', label: 'Reading src/auth/*.ts', startTime: 1_000_000, cwd: '/p', tokenCount: 34_000, tokenSamples: [], model: 'claude-haiku' },
+    ],
+  }) as never)
+  const raise = $ as unknown as {
+    agent: { spawn: (input: object) => Promise<unknown> }
+    turn: { start: (input: object) => Promise<unknown>; complete: (input: object) => Promise<unknown> }
+    tool: { call: (input: object) => Promise<unknown> }
+    prompt: { submit: (input: object) => Promise<unknown> }
+  }
+  const spawn = (description: string, subagentType: string, background: boolean) =>
+    raise.agent.spawn({ tool_use_id: description, prompt: 'p', description, subagentType, provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background, fork: false })
+  await raise.turn.start({ text: 'look around', turnId: 't1' })
+  await spawn('Find auth code', 'Explore', true)
+  await spawn('Review diff', 'general-purpose', false)
+  await raise.tool.call({ tool: 'Bash', command: 'npm run dev', description: 'Start the dev server', run_in_background: true })
+  await clock.advance(90_000)
+  await raise.turn.complete({ answer: 'looks fine', durationMs: 0, isAborted: false, turnId: 'r', reason: 'answer', agentId: 'a2' })
+
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  expect(await ui.find({ type: 'Button', key: 'tab-agents' })).toMatchObject({ props: { label: 'Agents (2)' } })
+  await ui.press({ key: 'tab-agents' }) // reads the engine's list: a1's progress and tokens
+  expect(await ui.find({ type: 'Text', text: /2 running · 1 finished/ })).toBeDefined()
+  const card = async (id: string) => (await ui.find({ type: 'Box', key: `task-${id}-card` }))?.text ?? ''
+  expect(await card('a1')).toMatch(/Find auth code.*● RUNNING.*Explore · background · 1m 30s · 34k tokens · claude-haiku.*Reading src\/auth\/\*\.ts/s)
+  expect(await card('a2')).toMatch(/Review diff.*✓ DONE.*general-purpose · 1m 30s/s)
+  expect(await card('b1')).toMatch(/Start the dev server.*● RUNNING.*shell/s)
+  await ui.press({ key: 'task-b1' })
+  expect((await ui.find({ type: 'Code' }))?.props.source).toBe('npm run dev')
+
+  // the command's notification ends it; the turn that notification starts is no prompt of the person's
+  const note = '<task-notification>\n<task-id>b1</task-id>\n<status>killed</status>\n<summary>Background command "Start the dev server" was stopped</summary>\n</task-notification>'
+  await raise.turn.complete({ answer: '', durationMs: 0, isAborted: false, turnId: 't1', reason: 'answer' })
+  await raise.prompt.submit({ text: note, origin: { kind: 'task-notification' }, wait: false })
+  await raise.turn.start({ text: note, turnId: 't2' })
+  expect(await card('b1')).toMatch(/■ STOPPED.*was stopped/s)
+  await ui.press({ key: 'tab-activity' })
+  expect(await ui.find({ type: 'Text', text: /💬 Prompt 2/ })).toBeUndefined()
+
+  expect(taskNotificationOf(note)).toEqual({ id: 'b1', status: 'killed', summary: 'Background command "Start the dev server" was stopped' })
+  expect(taskNotificationOf('no notification here')).toBeUndefined()
   await ui.unmount()
 })
