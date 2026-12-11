@@ -1,7 +1,7 @@
 {
   "name": "status-panel",
-  "version": "0.24.0",
-  "description": "Side panel: working directory, file read/write counts, and the agent's recent tool calls with diffs and readable output",
+  "version": "0.24.1",
+  "description": "Side panel: session summary, statistics, activity with diffs, fornix memory, and a dancing mascot",
   "types": "./types/index.d.ts",
   "author": {
     "name": "phuripatk"

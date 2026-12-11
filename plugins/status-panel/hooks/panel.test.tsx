@@ -234,6 +234,7 @@ test('Activity shows the last prompt\'s tasks and loads one earlier prompt per p
   await turn.start({ text: 'now add tests', turnId: 't2' })
   for (let n = 1; n <= 3; n++) await tools.call({ tool: 'mcp__srv__ping', n: `second ${n}` })
   await turn.start({ text: '', turnId: 't3' }) // a continuation joins the prompt before
+  await turn.start({ text: 'explore the repo', turnId: 's1', agentId: 'a1' }) // a subagent's turn is no prompt
   await tools.call({ tool: 'mcp__srv__ping', n: 'second 4' })
 
   const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })

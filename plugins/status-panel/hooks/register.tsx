@@ -217,7 +217,7 @@ async function summarize($: EngineInterface): Promise<void> {
     await update($, summary, s => ({ ...s, isUpdating: true, error: undefined }))
     const [prev, ps, list] = await Promise.all([read($, summary), read($, prompts), read($, calls)])
     const p = ps[ps.length - 1]
-    const tasks = (p ? list.filter(c => c.promptId === p.id) : list).slice(0, 25)
+    const tasks = (p ? list.filter(c => c.promptId === p.id) : list).slice(0, 25).reverse() // the newest 25, oldest first
     const steps = tasks.map(c => `${c.status === 'error' ? 'failed' : 'ok'}: ${prettyTool(c.tool)} ${c.summary}`.slice(0, 160)).join('\n')
     const prompt = [
       `Current summary:\n${prev.text || '(none yet: this is the first one)'}`,
@@ -276,6 +276,8 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
+    // a subagent's turn is not a prompt: it would steal currentPrompt and leave isWorking stuck on
+    if (e.agentId !== undefined) return next(e)
     await update($, working, () => true)
     const text = e.text.trim()
     if (text) {
