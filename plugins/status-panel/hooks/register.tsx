@@ -1695,17 +1695,38 @@ export const register: Register = on => {
     // no repo here: start one, or clone one into the folder while it is still empty (Finder's .DS_Store aside)
     const entries = view === 'git' && !repo ? await $.fs.list().catch(() => undefined) : undefined
     const isEmptyDir = entries?.every(x => x.name === '.DS_Store') ?? false
+    // the section header, as Fornix's: icon, title, a dim line of state, ↻ Refresh
+    const gitHead = (
+      <Box key="git-head" flexDirection="row" gap={1} alignItems="center">
+        {icon('git')}
+        <Text bold>GIT</Text>
+        <Box flexGrow={1}>
+          <Text dimColor wrap="truncate-end">
+            {repo ? `⎇ ${repo.branch} · ${repo.upstream ? `→ ${repo.upstream}` : 'no upstream'}` : 'not a repository'}
+            {repo && repo.ahead > 0 && <Text color="success"> ↑{repo.ahead}</Text>}
+            {repo && repo.behind > 0 && <Text color="warning"> ↓{repo.behind}</Text>}
+          </Text>
+        </Box>
+        <Button key="git-tab-refresh" plain onPress={() => checkGit($).then(() => loadGitMore($))}>
+          <Text color="suggestion">↻ Refresh</Text>
+        </Button>
+      </Box>
+    )
     const gitView = !repo ? (
       <Box flexDirection="column" gap={1}>
-        <Text dimColor>{home} is not in a git repository.</Text>
-        <Box flexDirection="row" gap={1}>
-          <Button key="git-init" label="⎇ Init git here" variant="primary" onPress={() => runGit($, ['init'])} />
-        </Box>
-        {isEmptyDir &&
-          Input && (
+        {gitHead}
+        <Box key="git-none" flexDirection="column" gap={1} borderStyle="round" borderDimColor paddingX={1}>
+          <Text dimColor italic>
+            This folder is not a git repository. Init git runs git init here
+            {isEmptyDir ? '; while the folder is empty you can clone a repository into it instead, by its URL.' : '.'}
+          </Text>
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            <Button key="git-init" label="Init git" variant="primary" onPress={() => runGit($, ['init'])} />
+          </Box>
+          {isEmptyDir && Input && (
             <Input
               key="git-clone"
-              placeholder="Or clone a repository into this empty folder: its URL, then Enter"
+              placeholder="Repository URL, then Enter to clone it here"
               submitLabel="clone"
               onSubmit={async v => {
                 if (!v.trim()) return
@@ -1714,26 +1735,21 @@ export const register: Register = on => {
               }}
             />
           )}
+        </Box>
         {outView}
       </Box>
     ) : (
       <Box flexDirection="column" gap={1}>
-        <Box key="git-head" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-          <Text bold color="claude">
-            ⎇ {repo.branch}
-          </Text>
-          <Text dimColor>{repo.upstream ? `→ ${repo.upstream}` : 'no upstream'}</Text>
-          {repo.ahead > 0 && <Text color="success">↑{repo.ahead}</Text>}
-          {repo.behind > 0 && <Text color="warning">↓{repo.behind}</Text>}
-          <Box flexGrow={1} />
-          <Button key="git-pull" label={repo.behind ? `↓ Pull ${repo.behind}` : '↓ Pull'} onPress={() => runGit($, ['pull', '--no-edit'])} />
+        {gitHead}
+        <Box key="git-sync" flexDirection="row" gap={1} flexWrap="wrap">
+          <Button key="git-pull" label={repo.behind ? `↓ Pull ${repo.behind}` : '↓ Pull'} variant="secondary" onPress={() => runGit($, ['pull', '--no-edit'])} />
           <Button
             key="git-push"
             label={repo.ahead ? `↑ Push ${repo.ahead}` : '↑ Push'}
+            variant="secondary"
             // ponytail: a branch with no upstream goes to `origin`; pick a remote if one ever isn't
             onPress={() => runGit($, repo.upstream ? ['push'] : ['push', '-u', 'origin', 'HEAD'])}
           />
-          <Button key="git-tab-refresh" label="↻" onPress={() => Promise.all([checkGit($), loadGitMore($)])} />
         </Box>
         {more?.remotes.length === 0 && Input && (
           <Input
