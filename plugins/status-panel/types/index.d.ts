@@ -210,7 +210,7 @@ declare module 'claude-code' {
       /** Subagents and background commands this session started, newest first (the newest 50). */
       tasks: BgTask[]
       /** The Git tab's branches and stashes, read when it opens and after each of its actions. */
-      gitMore: { branches: string[]; stashes: { ref: string; text: string }[] } | null
+      gitMore: { branches: string[]; stashes: { ref: string; text: string }[]; remotes: string[] } | null
       /** The Git tab's last command and what it printed. */
       gitOut: { cmd: string; text: string; isOk: boolean; isRunning: boolean } | null
       /** The destructive Git action pressed once, waiting for the second press that confirms it. */

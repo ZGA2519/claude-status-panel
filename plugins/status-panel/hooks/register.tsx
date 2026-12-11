@@ -308,8 +308,13 @@ const isStaged = (f: { code: string }) => !' ?'.includes(f.code[0] ?? ' ')
 /** The Git tab's branches and stashes. */
 async function loadGitMore($: EngineInterface): Promise<void> {
   const out = (argv: string[]) => $.process.run(argv, { timeoutMs: 10_000 }).then(r => (r.exitCode === 0 ? r.stdout : ''), () => '')
-  const [branches, stashes] = await Promise.all([out(['git', 'branch', '--format=%(refname:short)']), out(['git', 'stash', 'list', '--format=%gd%x09%s'])])
-  await update($, gitMore, () => ({ branches: branches.split('\n').filter(Boolean), stashes: stashesOf(stashes) }))
+  const [branches, stashes, remotes] = await Promise.all([
+    out(['git', 'branch', '--format=%(refname:short)']),
+    out(['git', 'stash', 'list', '--format=%gd%x09%s']),
+    out(['git', 'remote']),
+  ])
+  const names = (s: string) => s.split('\n').filter(Boolean)
+  await update($, gitMore, () => ({ branches: names(branches), stashes: stashesOf(stashes), remotes: names(remotes) }))
 }
 
 /** One git command from the Git tab, one at a time: what it printed is shown, then the tree is read again. */
@@ -1702,7 +1707,11 @@ export const register: Register = on => {
               key="git-clone"
               placeholder="Or clone a repository into this empty folder: its URL, then Enter"
               submitLabel="clone"
-              onSubmit={v => v.trim() !== '' && runGit($, ['clone', '--', v.trim(), '.'])}
+              onSubmit={async v => {
+                if (!v.trim()) return
+                await $.fs.remove(`${cwd}/.DS_Store`).catch(() => {}) // git clones only into a folder with nothing in it
+                await runGit($, ['clone', '--', v.trim(), '.'])
+              }}
             />
           )}
         {outView}
@@ -1726,6 +1735,14 @@ export const register: Register = on => {
           />
           <Button key="git-tab-refresh" label="↻" onPress={() => Promise.all([checkGit($), loadGitMore($)])} />
         </Box>
+        {more?.remotes.length === 0 && Input && (
+          <Input
+            key="git-remote"
+            placeholder="No remote yet: its URL, then Enter, adds it as origin for Push and Pull"
+            submitLabel="add"
+            onSubmit={v => v.trim() !== '' && runGit($, ['remote', 'add', '--', 'origin', v.trim()])}
+          />
+        )}
         {outView}
         {gitCard(
           'git-changes',
