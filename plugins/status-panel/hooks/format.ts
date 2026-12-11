@@ -324,3 +324,24 @@ export const syncModeOf = (text: unknown): NonNullable<FornixServer['sync']> => 
   const t = String(text).replace(/\s/g, '')
   return t === 'readonly' || t === 'detail' ? t : 'full'
 }
+
+/** What Haiku reads to draft a commit message: the session's summary and prompt for the why, the diff for the what. */
+export function commitPrompt(s: { summary: string; prompt: string; stat: string; diff: string; untracked: string[] }): string {
+  return [
+    s.summary ? `What this session did (its running summary):\n${s.summary}` : '',
+    s.prompt ? `The latest request: ${s.prompt}` : '',
+    s.stat ? `git diff --stat HEAD:\n${s.stat}` : '',
+    s.untracked.length ? `New, untracked files:\n${s.untracked.join('\n')}` : '',
+    `The diff (may be cut):\n${s.diff.slice(0, 12_000) || '(none)'}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+/** A drafted commit message without the code fence or preamble a model sometimes adds. */
+export const cleanCommit = (text: string) =>
+  text
+    .trim()
+    .replace(/^```[\w-]*\n([\s\S]*?)\n```$/, '$1')
+    .replace(/^(?:here(?:'s| is) (?:a|the) commit message:?\s*\n+)/i, '')
+    .trim()

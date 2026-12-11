@@ -146,7 +146,7 @@ export type Account = {
   checkedAt: number
 }
 
-export type Tab = 'summary' | 'stats' | 'activity' | 'fornix' | 'history'
+export type Tab = 'summary' | 'stats' | 'activity' | 'fornix' | 'history' | 'snippets'
 
 declare module 'claude-code' {
   interface PluginState {
@@ -176,6 +176,12 @@ declare module 'claude-code' {
       /** The context window by category, as /context lists it; null until the meter is opened. */
       contextParts: { name: string; tokens: number }[] | null
       history: HistoryEntry[]
+      /** A commit message Haiku drafted from the working tree's diff; null when none is shown. */
+      commitDraft: { text: string; isDrafting: boolean; error?: string } | null
+      /** This folder's saved prompts, kept in $.store under `snippets:<cwd>`. */
+      snippets: string[]
+      /** The header folded into one line; kept in $.store across sessions. */
+      isCompact: boolean
     }
   }
 }

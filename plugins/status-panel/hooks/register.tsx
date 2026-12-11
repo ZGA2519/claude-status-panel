@@ -5,6 +5,8 @@ import type { Account, Call, FornixMemory, FornixSearch, FornixServer, HistoryEn
 import {
   accountLines,
   accountOf,
+  cleanCommit,
+  commitPrompt,
   contextLine,
   describe,
   diffBody,
@@ -55,6 +57,9 @@ const waiting = atom({ plugin: 'status-panel', key: 'waiting' } as const, null)
 const gitDiffs = atom({ plugin: 'status-panel', key: 'gitDiffs' } as const, {})
 const contextParts = atom({ plugin: 'status-panel', key: 'contextParts' } as const, null)
 const history = atom({ plugin: 'status-panel', key: 'history' } as const, [])
+const commitDraft = atom({ plugin: 'status-panel', key: 'commitDraft' } as const, null)
+const snippets = atom({ plugin: 'status-panel', key: 'snippets' } as const, [])
+const isCompact = atom({ plugin: 'status-panel', key: 'isCompact' } as const, false)
 
 const TINT = { running: 'warning', done: 'success', error: 'error' } as const
 const BADGE = { running: '● RUNNING', done: '✓ DONE', error: '✕ FAILED' } as const
@@ -69,6 +74,11 @@ const CONTEXT_WARN = 80 // percent of the window from which the meter turns red 
 const WAIT_NOTIFY_MS = 30_000 // how long the session waits on the person before a notification says so
 const LIMIT_ALERTS = [95, 80] as const // percent of a plan limit at which one notification goes out, each once per window
 const HISTORY_KEEP = 20 // past sessions the History tab keeps, across folders
+const SNIPPETS_KEEP = 30 // saved prompts per folder
+const COMMIT_SYSTEM =
+  'You write git commit messages in Conventional Commits form: a subject line under 72 characters, ' +
+  '`type(scope): summary` in the imperative, then a blank line and 2 to 5 short bullets on what changed and why. ' +
+  'Reply with the message alone: no code fence, no preamble.'
 const WAIT_NOTE: Record<string, string> = {
   'permission prompt': 'Claude needs your approval to go on',
   'input needed': 'Claude is waiting for your answer',
@@ -283,6 +293,40 @@ const resetsIn = (resetsAt: string | undefined, now: number) =>
 const limitAlerted = new Map<string, number>()
 let waitTimer: ReturnType<EngineInterface['clock']['after']> | undefined
 
+type Surface = Parameters<EngineInterface['ui']['copy']>[0]['surface']
+
+/** A commit message for the working tree, drafted by Haiku from the diff and the session's summary, then copied. */
+async function draftCommit($: EngineInterface, surface: Surface): Promise<void> {
+  if ((await read($, commitDraft))?.isDrafting) return
+  await update($, commitDraft, () => ({ text: '', isDrafting: true }))
+  try {
+    const out = (argv: string[]) => $.process.run(argv, { timeoutMs: 15_000 }).then(r => (r.exitCode === 0 ? r.stdout : ''), () => '')
+    const [stat, diff, g, sm, ps] = await Promise.all([out(['git', 'diff', '--stat', 'HEAD']), out(['git', 'diff', 'HEAD']), read($, git), read($, summary), read($, prompts)])
+    const untracked = (g?.files ?? []).filter(f => f.code === '??').map(f => gitPath(f.path))
+    if (!diff.trim() && untracked.length === 0) throw new Error('nothing to commit against HEAD')
+    const prompt = commitPrompt({ summary: sm.text, prompt: ps.at(-1)?.text ?? '', stat, diff, untracked })
+    const r = await $.model.complete({ model: 'haiku', system: COMMIT_SYSTEM, prompt, maxTokens: 400 })
+    if (!r.isAnswered || !r.text.trim()) throw new Error(r.isAnswered ? 'empty reply' : r.reason)
+    const text = cleanCommit(r.text)
+    await update($, commitDraft, () => ({ text, isDrafting: false }))
+    const isCopied = await $.ui.copy({ text, surface }).then(c => c.isCopied, () => false)
+    void $.ui.toast(isCopied ? 'Commit message copied' : 'Commit message drafted')
+  } catch (err) {
+    await update($, commitDraft, () => ({ text: '', isDrafting: false, error: errText(err) }))
+  }
+}
+
+/** This folder's saved prompts: read from $.store, changed by `fn` and written back when `fn` is given. */
+async function editSnippets($: EngineInterface, fn?: (list: string[]) => string[]): Promise<void> {
+  const key = `snippets:${await $.session.cwd()}`
+  // the stored list, not the atom: another window on this folder may have saved since
+  const saved = await $.store.get(key)
+  const was = Array.isArray(saved) ? saved.filter((x): x is string => typeof x === 'string') : []
+  const list = fn ? fn(was).slice(0, SNIPPETS_KEEP) : was
+  if (fn) await $.store.set(key, list)
+  await update($, snippets, () => list)
+}
+
 /** Save this session to the History tab: a light entry in the shared list, its Markdown report beside it. */
 async function saveHistory($: EngineInterface): Promise<void> {
   const [id, cwd, ps, sm, st, all, u, g, at] = await Promise.all([
@@ -378,6 +422,8 @@ export const register: Register = on => {
       if (isSummaryDue && !isSummarizing) void summarize($)
     })
     custom = isMascot(saved) ? saved : undefined
+    const compact = await $.store.get('compactHeader')
+    await update($, isCompact, () => compact === true)
     await update($, stats, s => (s.startedAt ? s : { ...s, startedAt: now }))
     // ponytail: 4 redraws a second of the CLI pane while working, 2 GIF frames a step; lower if a slow terminal lags
     $.clock.every(250, () => {
@@ -583,6 +629,9 @@ export const register: Register = on => {
     const diffs = await read($, gitDiffs)
     const parts = await read($, contextParts)
     const past = await read($, history)
+    const draftMsg = await read($, commitDraft)
+    const snips = await read($, snippets)
+    const compact = await read($, isCompact)
     const sessionId = await $.session.id().catch(() => '') // only to leave this session out of History
     await read($, mascotRev) // redraw when a mascot is uploaded or reset
     const pet = custom ?? DEFAULT_MASCOT // undefined: no mascot until one is picked
@@ -601,7 +650,7 @@ export const register: Register = on => {
       await update($, query, () => '')
       await update($, limit, () => 1)
     }
-    isTextMascotShown = isCli && pet !== undefined
+    isTextMascotShown = isCli && pet !== undefined && !compact
     const isActive = isBusy && !wait // waiting on the person is no work: the mascot rests
     isDancing = isActive
     const step = isCli && isActive ? await read($, beat) : 0 // read only here, so the desktop never redraws per beat
@@ -720,6 +769,7 @@ export const register: Register = on => {
       list.length === 0 ? "Waiting for the agent's first tool call…" : shown.length === 0 ? `No tasks match “${q.trim()}”.` : ''
 
     const setTab = async (t: Tab) => {
+      if (t === 'snippets') await editSnippets($)
       if (t === 'history') {
         // the stored list: sessions in other windows save to it too
         const saved = await $.store.get('history')
@@ -738,6 +788,7 @@ export const register: Register = on => {
         {tabButton('activity', 'Activity')}
         {tabButton('fornix', servers.some(sv => sv.state === 'down') ? 'Fornix ✕' : servers.length > 1 ? `Fornix (${servers.length})` : 'Fornix')}
         {tabButton('history', 'History')}
+        {tabButton('snippets', snips.length ? `Snippets (${snips.length})` : 'Snippets')}
       </Box>
     )
 
@@ -800,6 +851,26 @@ export const register: Register = on => {
       const text = await $.store.get(`report:${entry.id}`)
       if (typeof text !== 'string') return void $.ui.toast('That session’s report was not kept')
       await copyText(text, entry.updatedAt)
+    }
+    const toggleCompact = async () => {
+      await $.store.set('compactHeader', !compact)
+      await update($, isCompact, () => !compact)
+    }
+    const copyDraft = async () => {
+      if (!draftMsg?.text) return
+      const r = await $.ui.copy({ text: draftMsg.text, surface: e.surface }).catch(() => ({ isCopied: false }))
+      void $.ui.toast(r.isCopied ? 'Commit message copied' : 'No clipboard here: select the message to copy it')
+    }
+    // a snippet is whatever the prompt box holds: type it there (several lines are fine), then save it here
+    const saveSnippet = async () => {
+      const text = (await $.prompt.read()).text.trim()
+      if (!text) return void $.ui.toast('Type the prompt in the prompt box first, then save it here')
+      await editSnippets($, list => [text.slice(0, 2000), ...list.filter(x => x !== text)])
+      void $.ui.toast('Snippet saved for this folder')
+    }
+    const useSnippet = async (text: string) => {
+      const r = await $.prompt.fill({ text }).catch(() => ({ isFilled: false }))
+      if (!r.isFilled) void $.ui.toast('There is no prompt box to fill here')
     }
     // a changed file's diff, read fresh each time it opens
     const openDiff = async (f: { code: string; path: string }) => {
@@ -1165,6 +1236,90 @@ export const register: Register = on => {
       </Box>
     )
 
+    const snippetsView = (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+          {icon('todo')}
+          <Text bold>SNIPPETS</Text>
+          <Text dimColor>
+            {snips.length} saved for this folder
+          </Text>
+          <Box flexGrow={1} />
+          <Button key="snippet-save" plain onPress={saveSnippet}>
+            <Text color="suggestion">＋ Save prompt box</Text>
+          </Button>
+        </Box>
+        {snips.length === 0 && (
+          <Box borderStyle="round" borderDimColor paddingX={1}>
+            <Text dimColor italic>
+              Type a prompt you reuse in the prompt box, then ＋ Save prompt box. Click a saved one to put it back in the box, ready to edit and send.
+            </Text>
+          </Box>
+        )}
+        {snips.map((text, i) => {
+          const [first = '', ...more] = text.split('\n')
+          return (
+            <Box key={`snippet-${i}`} flexDirection="row" gap={1} alignItems="center" borderStyle="round" borderDimColor paddingX={1}>
+              <Box flexGrow={1} flexShrink={1}>
+                <Button key={`snippet-use-${i}`} plain onPress={() => useSnippet(text)}>
+                  <Text wrap="truncate-end">{first}</Text>
+                  {more.length > 0 && <Text dimColor> +{more.length} line{more.length === 1 ? '' : 's'}</Text>}
+                </Button>
+              </Box>
+              <Button key={`snippet-del-${i}`} plain onPress={() => editSnippets($, list => list.filter(x => x !== text))}>
+                <Text dimColor>✕</Text>
+              </Button>
+            </Box>
+          )
+        })}
+      </Box>
+    )
+
+    // the header in one line: status, context, folder and branch, the fullest plan limit
+    const topLimit = [...(use?.limits ?? [])].sort((a, b) => b.percentUsed - a.percentUsed)[0]
+    const compactLine = (
+      <Box
+        key="compact"
+        flexDirection="row"
+        gap={1}
+        alignItems="center"
+        flexWrap="wrap"
+        {...(isCli ? {} : { borderStyle: 'round', borderColor: 'claude', paddingX: 1 })}
+      >
+        <Text bold color="claude">
+          ✻
+        </Text>
+        {wait ? (
+          <Text color="warning" bold>
+            ⏸ waiting · {wait}
+          </Text>
+        ) : isBusy ? (
+          <Text color="claude">♪ working</Text>
+        ) : (
+          <Text dimColor>idle</Text>
+        )}
+        {use?.percent !== undefined && <Text color={ctxTint}>· {use.percent}% context</Text>}
+        <Button key="open-cwd-compact" plain onPress={openCwd}>
+          <Text color="suggestion">· {home.split('/').pop() || home}</Text>
+        </Button>
+        {repo && (
+          <Text color="claude">
+            ⎇ {repo.branch}
+            {repo.files.length ? <Text dimColor> · {repo.files.length} changed</Text> : null}
+          </Text>
+        )}
+        {topLimit && (
+          <Text color={topLimit.percentUsed >= CONTEXT_WARN ? 'error' : topLimit.percentUsed >= 60 ? 'warning' : undefined} dimColor={topLimit.percentUsed < 60}>
+            · {limitLabel(topLimit.kind).replace(/ limit$/, '')} {topLimit.percentUsed}%
+          </Text>
+        )}
+        <Box flexGrow={1} />
+        <Button key="header-expand" plain onPress={toggleCompact}>
+          <Text dimColor>▾ Expand</Text>
+        </Button>
+      </Box>
+    )
+
     const pastHere = past.filter(x => x.cwd === cwd && x.id !== sessionId)
     const historyView = (
       <Box flexDirection="column" gap={1}>
@@ -1217,191 +1372,230 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box
-          key="claude"
-          flexDirection="row"
-          gap={2}
-          alignItems="center"
-          {...(isCli ? {} : { borderStyle: 'round', borderColor: 'claude', paddingX: 1 })}
-        >
-          <Box key="mascot" flexDirection="column" flexShrink={0}>
-            {!pet ? null : Svg ? (
-              <Svg
-                source={mascot(isActive, pet)}
-                alt={isActive ? 'Your mascot dancing while Claude works' : 'Your mascot, idle'}
-                width={pet.width}
-                height={pet.height}
-              />
-            ) : isCli ? (
-              <Box flexDirection="column">
-                {mascotText(step, pet).map(row => (
-                  <Text>{row.map(span => (span.color ? <Text color={span.color} backgroundColor={span.bg}>{span.text}</Text> : span.text))}</Text>
-                ))}
-              </Box>
-            ) : (
-              <Text color="claude">✻</Text>
-            )}
-          </Box>
-          <Box flexDirection="column" flexGrow={1}>
-            <Text bold color="claude">
-              Claude
-            </Text>
-            {wait ? (
-              <Text color="warning" bold>
-                ⏸ waiting on you · {wait}
-              </Text>
-            ) : isBusy ? (
-              <Text color="claude">♪ working…</Text>
-            ) : (
-              <Text dimColor>idle · waiting for you</Text>
-            )}
-            <Text dimColor>{model}</Text>
-            {use && (
-              <Box key="context" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-                <Button key="context-toggle" plain onPress={openContext}>
-                  <Text color={ctxTint}>
-                    {'█'.repeat(ctxCells)}
-                    <Text dimColor>{'░'.repeat(10 - ctxCells)}</Text>
-                  </Text>
-                  <Text color={ctxTint}> {contextLine(use)}</Text>
-                  <Text dimColor> {isContextOpen ? '▾' : '▸'}</Text>
-                </Button>
-                {(use.percent ?? 0) >= CONTEXT_WARN && !isBusy && (
-                  <Button key="compact" plain onPress={compactNow}>
-                    <Text color="suggestion">Compact</Text>
-                  </Button>
-                )}
-              </Box>
-            )}
-            {isContextOpen && (
-              <Box key="context-parts" flexDirection="column">
-                {parts === null ? (
-                  <Text dimColor italic>
-                    counting…
-                  </Text>
+        {compact ? compactLine : (
+          <Box key="header" flexDirection="column" gap={1}>
+            <Box
+              key="claude"
+              flexDirection="row"
+              gap={2}
+              alignItems="center"
+              {...(isCli ? {} : { borderStyle: 'round', borderColor: 'claude', paddingX: 1 })}
+            >
+              <Box key="mascot" flexDirection="column" flexShrink={0}>
+                {!pet ? null : Svg ? (
+                  <Svg
+                    source={mascot(isActive, pet)}
+                    alt={isActive ? 'Your mascot dancing while Claude works' : 'Your mascot, idle'}
+                    width={pet.width}
+                    height={pet.height}
+                  />
+                ) : isCli ? (
+                  <Box flexDirection="column">
+                    {mascotText(step, pet).map(row => (
+                      <Text>{row.map(span => (span.color ? <Text color={span.color} backgroundColor={span.bg}>{span.text}</Text> : span.text))}</Text>
+                    ))}
+                  </Box>
                 ) : (
-                  counts('ctx', parts.map(c => ({ name: c.name, n: c.tokens })), Infinity, fmtNum)
+                  <Text color="claude">✻</Text>
                 )}
               </Box>
-            )}
-          </Box>
-          {/* the mascot controls sit at the card's right edge */}
-          <Box flexDirection="column" alignItems="flex-end" alignSelf="flex-start" flexShrink={0}>
-            <Button key="mascot-upload" plain onPress={uploadMascot}>
-              <Text color="suggestion">🖼 Change mascot</Text>
-            </Button>
-            {custom && (
-              <Button key="mascot-reset" plain onPress={resetMascot}>
-                <Text dimColor>{DEFAULT_MASCOT ? '↺ Default' : '✕ Remove'}</Text>
-              </Button>
-            )}
-          </Box>
-        </Box>
-
-        <Box key="cwd" flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={1}>
-          <Box flexDirection="row" gap={1} alignItems="center">
-            {icon('folder', 18)}
-            <Text dimColor bold>
-              WORKING DIRECTORY
-            </Text>
-          </Box>
-          <Button key="open-cwd" plain onPress={openCwd}>
-            <Text bold color="suggestion" wrap="truncate-start">
-              {home}
-            </Text>
-            <Text dimColor> ↗</Text>
-          </Button>
-          {repo && (
-            <Box key="git" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-              <Text color="claude">⎇ {repo.branch}</Text>
-              {repo.ahead > 0 && <Text color="success">↑{repo.ahead}</Text>}
-              {repo.behind > 0 && <Text color="warning">↓{repo.behind}</Text>}
-              {repo.files.length === 0 ? (
-                <Text dimColor>· clean</Text>
-              ) : (
-                <Button key="git-toggle" plain dimColor={!isGitOpen} onPress={() => toggle('git-files')}>
-                  {`· ${[changed && `${changed} changed`, untracked && `${untracked} untracked`].filter(Boolean).join(' · ')} ${isGitOpen ? '▾' : '▸'}`}
+              <Box flexDirection="column" flexGrow={1}>
+                <Text bold color="claude">
+                  Claude
+                </Text>
+                {wait ? (
+                  <Text color="warning" bold>
+                    ⏸ waiting on you · {wait}
+                  </Text>
+                ) : isBusy ? (
+                  <Text color="claude">♪ working…</Text>
+                ) : (
+                  <Text dimColor>idle · waiting for you</Text>
+                )}
+                <Text dimColor>{model}</Text>
+                {use && (
+                  <Box key="context" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+                    <Button key="context-toggle" plain onPress={openContext}>
+                      <Text color={ctxTint}>
+                        {'█'.repeat(ctxCells)}
+                        <Text dimColor>{'░'.repeat(10 - ctxCells)}</Text>
+                      </Text>
+                      <Text color={ctxTint}> {contextLine(use)}</Text>
+                      <Text dimColor> {isContextOpen ? '▾' : '▸'}</Text>
+                    </Button>
+                    {(use.percent ?? 0) >= CONTEXT_WARN && !isBusy && (
+                      <Button key="compact" plain onPress={compactNow}>
+                        <Text color="suggestion">Compact</Text>
+                      </Button>
+                    )}
+                  </Box>
+                )}
+                {isContextOpen && (
+                  <Box key="context-parts" flexDirection="column">
+                    {parts === null ? (
+                      <Text dimColor italic>
+                        counting…
+                      </Text>
+                    ) : (
+                      counts('ctx', parts.map(c => ({ name: c.name, n: c.tokens })), Infinity, fmtNum)
+                    )}
+                  </Box>
+                )}
+              </Box>
+              {/* the mascot controls sit at the card's right edge */}
+              <Box flexDirection="column" alignItems="flex-end" alignSelf="flex-start" flexShrink={0}>
+                <Button key="mascot-upload" plain onPress={uploadMascot}>
+                  <Text color="suggestion">🖼 Change mascot</Text>
                 </Button>
-              )}
-              <Box flexGrow={1} />
-              <Button key="git-refresh" plain onPress={() => checkGit($)}>
-                <Text color="suggestion">↻</Text>
-              </Button>
-            </Box>
-          )}
-          {repo && isGitOpen &&
-            repo.files.slice(0, 20).map(f => {
-              const isDiffOpen = pins.includes(`git-diff:${f.path}`)
-              const diff = diffs[f.path]
-              return (
-                <Box key={`git-${f.path}`} flexDirection="column">
-                  <Button key={`git-file-${f.path}`} plain onPress={() => openDiff(f)}>
-                    <Text color={f.code === '??' ? 'warning' : f.code.includes('D') ? 'error' : 'success'}>{f.code.replace(/ /g, '·')}</Text>
-                    <Text wrap="truncate-start"> {f.path}</Text>
-                    <Text dimColor> {isDiffOpen ? '▾' : '▸'}</Text>
+                {custom && (
+                  <Button key="mascot-reset" plain onPress={resetMascot}>
+                    <Text dimColor>{DEFAULT_MASCOT ? '↺ Default' : '✕ Remove'}</Text>
                   </Button>
-                  {isDiffOpen && (
-                    <Code
-                      source={diff ?? 'loading…'}
-                      format={diff?.startsWith('@@') ? 'diff' : undefined}
-                      path={gitPath(f.path)}
-                    />
+                )}
+                <Button key="header-compact" plain onPress={toggleCompact}>
+                  <Text dimColor>▴ Compact</Text>
+                </Button>
+              </Box>
+            </Box>
+
+            <Box key="cwd" flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={1}>
+              <Box flexDirection="row" gap={1} alignItems="center">
+                {icon('folder', 18)}
+                <Text dimColor bold>
+                  WORKING DIRECTORY
+                </Text>
+              </Box>
+              <Button key="open-cwd" plain onPress={openCwd}>
+                <Text bold color="suggestion" wrap="truncate-start">
+                  {home}
+                </Text>
+                <Text dimColor> ↗</Text>
+              </Button>
+              {repo && (
+                <Box key="git" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+                  <Text color="claude">⎇ {repo.branch}</Text>
+                  {repo.ahead > 0 && <Text color="success">↑{repo.ahead}</Text>}
+                  {repo.behind > 0 && <Text color="warning">↓{repo.behind}</Text>}
+                  {repo.files.length === 0 ? (
+                    <Text dimColor>· clean</Text>
+                  ) : (
+                    <Button key="git-toggle" plain dimColor={!isGitOpen} onPress={() => toggle('git-files')}>
+                      {`· ${[changed && `${changed} changed`, untracked && `${untracked} untracked`].filter(Boolean).join(' · ')} ${isGitOpen ? '▾' : '▸'}`}
+                    </Button>
+                  )}
+                  <Box flexGrow={1} />
+                  {repo.files.length > 0 && (
+                    <Button key="commit-draft" plain onPress={() => draftCommit($, e.surface)}>
+                      <Text color="suggestion">{draftMsg?.isDrafting ? 'drafting…' : '✎ Commit message'}</Text>
+                    </Button>
+                  )}
+                  <Button key="git-refresh" plain onPress={() => checkGit($)}>
+                    <Text color="suggestion">↻</Text>
+                  </Button>
+                </Box>
+              )}
+              {repo && isGitOpen &&
+                repo.files.slice(0, 20).map(f => {
+                  const isDiffOpen = pins.includes(`git-diff:${f.path}`)
+                  const diff = diffs[f.path]
+                  return (
+                    <Box key={`git-${f.path}`} flexDirection="column">
+                      <Button key={`git-file-${f.path}`} plain onPress={() => openDiff(f)}>
+                        <Text color={f.code === '??' ? 'warning' : f.code.includes('D') ? 'error' : 'success'}>{f.code.replace(/ /g, '·')}</Text>
+                        <Text wrap="truncate-start"> {f.path}</Text>
+                        <Text dimColor> {isDiffOpen ? '▾' : '▸'}</Text>
+                      </Button>
+                      {isDiffOpen && (
+                        <Code
+                          source={diff ?? 'loading…'}
+                          format={diff?.startsWith('@@') ? 'diff' : undefined}
+                          path={gitPath(f.path)}
+                        />
+                      )}
+                    </Box>
+                  )
+                })}
+              {repo && isGitOpen && repo.files.length > 20 && <Text dimColor>… {repo.files.length - 20} more</Text>}
+              {draftMsg && (
+                <Box key="commit-box" flexDirection="column" marginTop={1}>
+                  <Box flexDirection="row" gap={1} alignItems="center">
+                    <Text dimColor bold>
+                      COMMIT MESSAGE
+                    </Text>
+                    <Box flexGrow={1} />
+                    {draftMsg.text !== '' && (
+                      <Button key="commit-copy" plain onPress={copyDraft}>
+                        <Text color="suggestion">⧉ Copy</Text>
+                      </Button>
+                    )}
+                    <Button key="commit-close" plain onPress={() => update($, commitDraft, () => null)}>
+                      <Text dimColor>✕</Text>
+                    </Button>
+                  </Box>
+                  {draftMsg.isDrafting ? (
+                    <Text dimColor italic>
+                      drafting from the diff…
+                    </Text>
+                  ) : draftMsg.error ? (
+                    <Text color="error">Could not draft one: {draftMsg.error}</Text>
+                  ) : (
+                    <Code source={draftMsg.text} />
                   )}
                 </Box>
-              )
-            })}
-          {repo && isGitOpen && repo.files.length > 20 && <Text dimColor>… {repo.files.length - 20} more</Text>}
-        </Box>
+              )}
+            </Box>
 
-        <Box key="account" flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={1}>
-          <Box flexDirection="row" gap={1} alignItems="center">
-            {icon('user', 18)}
-            <Text dimColor bold>
-              SIGNED IN AS
-            </Text>
-            <Box flexGrow={1} />
-            <Button key="account-refresh" plain onPress={() => readAccount($)}>
-              <Text color="suggestion">↻</Text>
-            </Button>
-          </Box>
-          {acct ? (
-            <Box flexDirection="column">
-              <Text bold color="suggestion" wrap="truncate-end">
-                {accountLines(acct).login}
-              </Text>
-              <Text>
-                <Text dimColor>Plan </Text>
-                {accountLines(acct).plan}
-              </Text>
-              {PAYG.has(acct.method) && use?.cost && (
-                <Text>
-                  <Text dimColor>Cost so far </Text>
-                  <Text bold>~${use.cost.usd.toFixed(2)}</Text>
-                  <Text dimColor> estimate{use.cost.hasUnknownPrice ? ', a model priced at another’s rates' : ''}</Text>
+            <Box key="account" flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={1}>
+              <Box flexDirection="row" gap={1} alignItems="center">
+                {icon('user', 18)}
+                <Text dimColor bold>
+                  SIGNED IN AS
+                </Text>
+                <Box flexGrow={1} />
+                <Button key="account-refresh" plain onPress={() => readAccount($)}>
+                  <Text color="suggestion">↻</Text>
+                </Button>
+              </Box>
+              {acct ? (
+                <Box flexDirection="column">
+                  <Text bold color="suggestion" wrap="truncate-end">
+                    {accountLines(acct).login}
+                  </Text>
+                  <Text>
+                    <Text dimColor>Plan </Text>
+                    {accountLines(acct).plan}
+                  </Text>
+                  {PAYG.has(acct.method) && use?.cost && (
+                    <Text>
+                      <Text dimColor>Cost so far </Text>
+                      <Text bold>~${use.cost.usd.toFixed(2)}</Text>
+                      <Text dimColor> estimate{use.cost.hasUnknownPrice ? ', a model priced at another’s rates' : ''}</Text>
+                    </Text>
+                  )}
+                  {use?.limits.map(l => (
+                    <Box key={`limit-${l.kind}`} flexDirection="row" justifyContent="space-between" gap={2}>
+                      <Text dimColor>{limitLabel(l.kind)}</Text>
+                      <Text>
+                        <Text bold color={l.percentUsed >= CONTEXT_WARN ? 'error' : l.percentUsed >= 60 ? 'warning' : undefined}>
+                          {l.percentUsed}% used
+                        </Text>
+                        {resetsIn(l.resetsAt, now) ? <Text dimColor> · {resetsIn(l.resetsAt, now)}</Text> : null}
+                      </Text>
+                    </Box>
+                  ))}
+                </Box>
+              ) : (
+                <Text dimColor italic>
+                  checking…
                 </Text>
               )}
-              {use?.limits.map(l => (
-                <Box key={`limit-${l.kind}`} flexDirection="row" justifyContent="space-between" gap={2}>
-                  <Text dimColor>{limitLabel(l.kind)}</Text>
-                  <Text>
-                    <Text bold color={l.percentUsed >= CONTEXT_WARN ? 'error' : l.percentUsed >= 60 ? 'warning' : undefined}>
-                      {l.percentUsed}% used
-                    </Text>
-                    {resetsIn(l.resetsAt, now) ? <Text dimColor> · {resetsIn(l.resetsAt, now)}</Text> : null}
-                  </Text>
-                </Box>
-              ))}
             </Box>
-          ) : (
-            <Text dimColor italic>
-              checking…
-            </Text>
-          )}
-        </Box>
+          </Box>
+        )}
 
         {tabBar}
 
-        {view === 'fornix' ? fornixView : view === 'stats' ? statsView : view === 'activity' ? activityView : view === 'history' ? historyView : summaryView}
+        {view === 'fornix' ? fornixView : view === 'stats' ? statsView : view === 'activity' ? activityView : view === 'history' ? historyView : view === 'snippets' ? snippetsView : summaryView}
       </Box>
     )
   })
