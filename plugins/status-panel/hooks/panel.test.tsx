@@ -1,8 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { accountLines, accountOf, describe, human, matches, mcpRows, patchToDiff, syncModeOf } from './format'
+import { accountLines, accountOf, contextLine, describe, fmtNum, gitStatusOf, human, matches, mcpRows, patchToDiff, sessionMarkdown, syncModeOf } from './format'
 import { DEFAULT_MASCOT, mascot, mascotText } from './mascot'
-import type { MascotAssets } from '../types'
+import type { Call, MascotAssets } from '../types'
 
 const PANE = {
   component: 'Pane',
@@ -402,7 +402,8 @@ test('the statistics tiles open what was read, written and called, and how often
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ plugin: 'status-panel', surface, ...PANE })
     await ui.press({ key: 'tab-stats' })
-    expect(await ui.find({ type: 'Text', text: 'src/a.ts' })).toBeUndefined() // closed until pressed
+    expect(await ui.find({ type: 'Text', text: /^src\/a\.ts$/ })).toBeUndefined() // closed until pressed
+    expect(await ui.find({ type: 'Text', text: 'Slowest' })).toBeDefined() // the longest calls, each with its file or command
     await ui.press({ key: 'stats-read' })
     const reads = await ui.findAll({ type: 'Text', text: /^(src\/a\.ts|b\.md)$/ })
     expect(reads.map(t => t.text)).toEqual(['src/a.ts', 'b.md']) // relative to the working directory, most read first
@@ -411,9 +412,9 @@ test('the statistics tiles open what was read, written and called, and how often
     expect(await ui.find({ type: 'Text', text: 'x.ts' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '+2' })).toBeDefined()
     await ui.press({ key: 'stats-tools' })
-    expect((await ui.findAll({ type: 'Text', text: 'Read' })).length).toBe(2) // its own list, beside Most used
+    expect((await ui.findAll({ type: 'Text', text: /^Read$/ })).length).toBe(2) // its own list, beside Most used
     for (const k of ['stats-read', 'stats-written', 'stats-tools']) await ui.press({ key: k }) // closed again: shared by surfaces
-    expect(await ui.find({ type: 'Text', text: 'src/a.ts' })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^src\/a\.ts$/ })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -446,4 +447,155 @@ test('the pane shows the signed-in account under the working directory', async (
     expect(box).toMatch(/SIGNED IN AS.*Claude account · me@example\.com.*Plan.*Claude Pro/s)
     await ui.unmount()
   }
+})
+
+test('gitStatusOf reads porcelain status, is:failed keeps failed calls, and the report is Markdown', async () => {
+  expect(gitStatusOf('## main...origin/main [ahead 2, behind 1]\n M src/a.ts\nA  b.ts\n?? notes/\n')).toEqual({
+    branch: 'main',
+    ahead: 2,
+    behind: 1,
+    files: [{ code: ' M', path: 'src/a.ts' }, { code: 'A ', path: 'b.ts' }, { code: '??', path: 'notes/' }],
+  })
+  expect(gitStatusOf('## No commits yet on dev\n')).toEqual({ branch: 'dev', ahead: 0, behind: 0, files: [] })
+  expect(gitStatusOf('## feature-x\n')).toMatchObject({ branch: 'feature-x', ahead: 0 })
+
+  const ok: Call = { id: '1', tool: 'Bash', status: 'done', summary: 'echo error', sections: [] }
+  const bad: Call = { ...ok, id: '2', status: 'error', summary: 'npm test' }
+  expect([ok, bad].filter(c => matches(c, 'is:failed')).map(c => c.id)).toEqual(['2'])
+  expect([ok, bad].filter(c => matches(c, 'is:failed npm')).map(c => c.id)).toEqual(['2'])
+
+  expect(fmtNum(142_000)).toBe('142k')
+  expect(fmtNum(1_250)).toBe('1.3k')
+  expect(contextLine({ tokens: 142_000, window: 200_000, percent: 71, limits: [] })).toBe('71% context · 142k / 200k')
+  expect(contextLine({ window: 200_000, limits: [] })).toBe('context · 200k window')
+
+  const md = sessionMarkdown({
+    where: '~/app',
+    model: 'claude-test',
+    summary: { text: '**Fixed login**', prompt: 1, updatedAt: 0, isUpdating: false },
+    stats: { calls: 2, failed: 1, ms: 3000, adds: 2, dels: 1, subagent: 0, byTool: {}, tokensIn: 0, tokensOut: 0, startedAt: 0, byWrite: { 'a.ts': { n: 1, adds: 2, dels: 1 } } },
+    prompts: [{ id: 't1', n: 1, text: 'fix login\nplease' }],
+    calls: [{ ...bad, promptId: 't1', ms: 2000 }, { ...ok, promptId: 't1', ms: 1000 }], // newest first, as kept
+    usage: null,
+    git: null,
+    now: 0,
+  })
+  expect(md).toContain('# Claude Code session · ~/app')
+  expect(md).toContain('## Summary\n\n**Fixed login**')
+  expect(md).toContain('- Tool calls: 2 (1 failed), 3.0s in all')
+  expect(md).toContain('  - `a.ts` ×1 (+2 −1)')
+  expect(md).toContain('### Prompt 1: “fix login”\n\n- ✓ Bash `echo error` (1.0s)\n- ✕ Bash `npm test` (2.0s)') // oldest first
+})
+
+test('the header meters the context window, the account card the plan limits, and Compact shows near full', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-11T10:00:00Z') })
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('fs.read', () => ({ deny: 'ENOENT' }))
+  on('process.run', ($, e) =>
+    e.argv[0] === 'claude' ? ({ value: { exitCode: 0, stdout: '{"loggedIn":true,"authMethod":"claude.ai","email":"me@example.com","subscriptionType":"max"}', stderr: '' } } as never) : ({ deny: 'no' } as never),
+  )
+  on('session.measure', ($, e) => ({ changed: e.changed }))
+  let compacted = 0
+  on('session.compact', () => {
+    compacted++
+    return { messages: [{ role: 'user', text: 'summary', toolUses: [] }] } as never
+  })
+  const session = ($ as unknown as { session: { measure: (input: object) => Promise<unknown> } }).session
+  const measure = (percent: number) =>
+    session.measure({
+      context: { tokens: percent * 2000, window: 200_000, percent },
+      rateLimits: [{ kind: 'five_hour', percentUsed: 23.5, resetsAt: '2026-12-11T12:30:00Z' }],
+      changed: ['context', 'rateLimits'],
+    })
+  await measure(40)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'status-panel', surface, ...PANE })
+    await ui.press({ key: 'account-refresh' })
+    expect((await ui.find({ type: 'Box', key: 'context' }))?.text).toMatch(/40% context · 80k \/ 200k/)
+    expect((await ui.find({ type: 'Box', key: 'account' }))?.text).toMatch(/5-hour limit.*23\.5% used · resets in 2h 30m/s)
+    expect(await ui.find({ type: 'Button', key: 'compact' })).toBeUndefined()
+    await ui.unmount()
+  }
+  await measure(85)
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'compact' })
+  expect(compacted).toBe(1)
+  await ui.unmount()
+})
+
+test('the working directory card shows git status and lists the changed files', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('fs.read', () => ({ deny: 'ENOENT' }))
+  let status = '## main...origin/main [ahead 1]\n M src/a.ts\n?? new.md\n'
+  on('process.run', ($, e) =>
+    e.argv[0] === 'git' ? ({ value: { exitCode: 0, stdout: status, stderr: '' } } as never) : ({ deny: 'no' } as never),
+  )
+  on('tool.call', () => ({ result: {}, text: 'ok' }))
+  const tools = $.tool as unknown as { call: (input: object) => Promise<unknown> }
+  await tools.call({ tool: 'Edit', file_path: '/w/src/a.ts', old_string: 'a', new_string: 'b' }) // an edit re-reads git
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'git-refresh' })
+  expect((await ui.find({ type: 'Box', key: 'git' }))?.text).toMatch(/⎇ main.*↑1.*1 changed · 1 untracked ▸/s)
+  await ui.press({ key: 'git-toggle' })
+  expect(await ui.find({ type: 'Text', text: 'src/a.ts' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'new.md' })).toBeDefined()
+
+  status = '## main...origin/main [ahead 2]\n'
+  await tools.call({ tool: 'Bash', command: 'git commit -am x' }) // a command that may change the tree re-reads it
+  expect((await ui.find({ type: 'Box', key: 'git' }))?.text).toMatch(/↑2.*clean/s)
+  await ui.unmount()
+})
+
+test('Failed opens Activity on the failed calls; a long turn notifies; Copy report puts the session on the clipboard', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', ($, e) => (String(e.tool).endsWith('boom') ? { result: {}, isError: true, text: 'it broke' } : { result: {}, text: 'ok' }) as never)
+  const notes: string[] = []
+  on('ui.notify', ($, e) => {
+    notes.push(e.text)
+    return { value: { isSent: true, channel: 'terminal_bell' } } as never
+  })
+  let copied = ''
+  on('ui.copy', ($, e) => {
+    copied = e.text
+    return { value: { isCopied: true } } as never
+  })
+  const raise = $ as unknown as {
+    turn: { start: (input: object) => Promise<unknown>; complete: (input: object) => Promise<unknown> }
+    tool: { call: (input: object) => Promise<unknown> }
+  }
+  await raise.turn.start({ text: 'ship it', turnId: 't1' })
+  await raise.tool.call({ tool: 'mcp__srv__ping', n: 'fine' })
+  await raise.tool.call({ tool: 'mcp__srv__boom', n: 'bad' })
+  await raise.turn.complete({ answer: '', durationMs: 5_000, isAborted: false, turnId: 't1', reason: 'answer' })
+  expect(notes).toEqual([]) // a short turn stays quiet
+  await raise.turn.start({ text: 'and the docs', turnId: 't2' })
+  await raise.tool.call({ tool: 'mcp__srv__ping', n: 'fine again' })
+  await raise.turn.complete({ answer: '', durationMs: 252_000, isAborted: false, turnId: 't2', reason: 'answer' })
+  expect(notes).toEqual(['Done after 4m 12s · “and the docs”'])
+  await raise.turn.complete({ answer: '', durationMs: 252_000, isAborted: true, turnId: 't2', reason: 'aborted' })
+  expect(notes.length).toBe(1) // an interrupt: its person is already here
+
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'tab-stats' })
+  await ui.press({ key: 'stats-failed' })
+  const rows = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('toggle-'))
+  expect(rows.length).toBe(1) // across both prompts, only the failed call
+  expect(await ui.find({ type: 'Text', text: /1 of 3 tasks match “is:failed”/ })).toBeDefined()
+
+  await ui.press({ key: 'tab-summary' })
+  await ui.press({ key: 'export' })
+  expect(copied).toContain('## Statistics')
+  expect(copied).toContain('### Prompt 1: “ship it”')
+  expect(copied).toContain('- ✕ srv · boom `bad`')
+  await ui.unmount()
 })
