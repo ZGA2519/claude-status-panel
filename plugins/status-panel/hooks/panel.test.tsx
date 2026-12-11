@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { accountLines, accountOf, contextLine, describe, fmtNum, gitStatusOf, human, matches, mcpRows, patchToDiff, sessionMarkdown, syncModeOf } from './format'
+import { accountLines, accountOf, cleanCommit, commitPrompt, contextLine, describe, fmtNum, gitStatusOf, human, matches, mcpRows, patchToDiff, sessionMarkdown, syncModeOf } from './format'
 import { DEFAULT_MASCOT, mascot, mascotText } from './mascot'
 import type { Call, MascotAssets } from '../types'
 
@@ -765,5 +765,133 @@ test('History keeps each session after its summary and lists earlier ones of the
   expect(saved.map(h => h.id)).toEqual(['s2', 's1']) // newest first
   expect(saved[0]).toMatchObject({ headline: 'Fixed login', firstPrompt: 'fix the login' })
   expect(String(store.get('report:s2'))).toContain('## Summary\n\n**Fixed login**')
+  await ui.unmount()
+})
+
+test('✎ Commit message drafts one from the diff and the summary, copies it, and shows it under the git line', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('tool.call', () => ({ result: {}, text: 'ok' }))
+  on('fs.read', () => ({ deny: 'ENOENT' }))
+  on('process.run', ($, e) => {
+    const out =
+      e.argv[1] === 'status' ? '## main\n M src/login.ts\n?? src/retry.ts\n'
+      : e.argv[2] === '--stat' ? ' src/login.ts | 4 ++--\n'
+      : '@@ -1 +1 @@\n-retry()\n+retryTwice()\n'
+    return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
+  })
+  let asked = ''
+  on('model.complete', ($, e) => {
+    asked = e.prompt
+    return { value: { isAnswered: true, text: '```\nfix(login): retry twice\n\n- the second try covers a slow token\n```', usage: {} } } as never
+  })
+  let copied = ''
+  on('ui.copy', ($, e) => {
+    copied = e.text
+    return { value: { isCopied: true } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  const raise = $ as unknown as { turn: { start: (input: object) => Promise<unknown> }; tool: { call: (input: object) => Promise<unknown> } }
+  await raise.turn.start({ text: 'make login retry', turnId: 't1' })
+  await raise.tool.call({ tool: 'Edit', file_path: '/w/src/login.ts', old_string: 'a', new_string: 'b' })
+
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'commit-draft' })
+  expect(asked).toContain('The latest request: make login retry')
+  expect(asked).toContain('src/login.ts | 4 ++--')
+  expect(asked).toContain('New, untracked files:\nsrc/retry.ts')
+  expect(asked).toContain('+retryTwice()')
+  const msg = 'fix(login): retry twice\n\n- the second try covers a slow token'
+  expect(copied).toBe(msg) // the fence dropped
+  expect((await ui.find({ type: 'Code' }))?.props.source).toBe(msg)
+  await ui.press({ key: 'commit-close' })
+  expect(await ui.find({ type: 'Text', text: 'COMMIT MESSAGE' })).toBeUndefined()
+
+  expect(cleanCommit('Here is the commit message:\n\nfeat: x')).toBe('feat: x')
+  expect(commitPrompt({ summary: '', prompt: '', stat: '', diff: '', untracked: [] })).toBe('The diff (may be cut):\n(none)')
+  await ui.unmount()
+})
+
+test('Snippets saves what the prompt box holds, per folder, and puts a saved one back in the box', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  const store = new Map<string, unknown>([['snippets:/other', ['not this folder']]])
+  on('store.get', ($, e) => ({ value: store.get(e.key) }))
+  on('store.set', ($, e) => (store.set(e.key, e.value), { value: undefined }))
+  let box = ''
+  on('prompt.read', () => ({ value: { text: box, cursor: box.length } }))
+  const filled: string[] = []
+  on('prompt.fill', ($, e) => {
+    filled.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length } as never
+  })
+  const toasts: string[] = []
+  on('ui.toast', ($, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'tab-snippets' })
+  expect(await ui.find({ type: 'Text', text: /0 saved for this folder/ })).toBeDefined()
+  await ui.press({ key: 'snippet-save' })
+  expect(toasts.at(-1)).toMatch(/Type the prompt in the prompt box first/)
+
+  box = '  run the tests and fix what fails\nthen summarize  '
+  await ui.press({ key: 'snippet-save' })
+  box = 'review the diff'
+  await ui.press({ key: 'snippet-save' })
+  expect(store.get('snippets:/w')).toEqual(['review the diff', 'run the tests and fix what fails\nthen summarize']) // newest first, trimmed
+  expect(await ui.find({ type: 'Text', text: '+1 line' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'tab-snippets' })).toMatchObject({ props: { label: 'Snippets (2)' } })
+
+  await ui.press({ key: 'snippet-use-1' })
+  expect(filled).toEqual(['run the tests and fix what fails\nthen summarize'])
+  await ui.press({ key: 'snippet-del-0' })
+  expect(store.get('snippets:/w')).toEqual(['run the tests and fix what fails\nthen summarize'])
+  expect(store.get('snippets:/other')).toEqual(['not this folder'])
+  await ui.unmount()
+})
+
+test('Compact folds the header into one line and stays folded', async ($, on) => {
+  mock.clock(on)
+  on('session.cwd', () => ({ value: '/home/u/app' }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('session.turns', () => ({ value: 1 }))
+  on('fs.read', () => ({ deny: 'ENOENT' }))
+  on('session.measure', ($, e) => ({ changed: e.changed }))
+  on('tool.call', () => ({ result: {}, text: 'ok' }))
+  on('process.run', ($, e) =>
+    e.argv[0] === 'git' ? ({ value: { exitCode: 0, stdout: '## dev\n M a.ts\n', stderr: '' } } as never) : ({ deny: 'no' } as never),
+  )
+  const store = new Map<string, unknown>()
+  on('store.get', ($, e) => ({ value: store.get(e.key) }))
+  on('store.set', ($, e) => (store.set(e.key, e.value), { value: undefined }))
+  const raise = $ as unknown as { session: { measure: (input: object) => Promise<unknown> }; tool: { call: (input: object) => Promise<unknown> } }
+  await raise.session.measure({
+    context: { tokens: 90_000, window: 200_000, percent: 45 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 12 }, { kind: 'seven_day', percentUsed: 64 }],
+    changed: ['context', 'rateLimits'],
+  })
+  await raise.tool.call({ tool: 'Bash', command: 'ls' })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'status-panel', surface, ...PANE })
+    if (surface === 'terminal') await ui.press({ key: 'header-compact' })
+    expect(await ui.find({ type: 'Box', key: 'account' })).toBeUndefined()
+    expect(await ui.find({ type: 'Box', key: 'cwd' })).toBeUndefined()
+    expect((await ui.find({ type: 'Box', key: 'compact' }))?.text).toMatch(/✻.*idle.*45% context.*· app.*⎇ dev · 1 changed.*Weekly 64%.*▾ Expand/s)
+    expect(await ui.find({ type: 'Button', key: 'tab-summary' })).toBeDefined() // the tabs stay
+    await ui.unmount()
+  }
+  expect(store.get('compactHeader')).toBe(true)
+  const ui = await $.ui.mount({ plugin: 'status-panel', surface: 'desktop', ...PANE })
+  await ui.press({ key: 'header-expand' })
+  expect(await ui.find({ type: 'Box', key: 'cwd' })).toBeDefined()
+  expect(store.get('compactHeader')).toBe(false)
   await ui.unmount()
 })
