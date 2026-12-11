@@ -1,16 +1,19 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, McpToolResult, Register } from 'claude-code'
 
-import type { Account, Call, FornixMemory, FornixSearch, FornixServer, MascotAssets, Prompt, SessionSummary, Stats, Tab, Usage } from '../types'
+import type { Account, Call, FornixMemory, FornixSearch, FornixServer, HistoryEntry, MascotAssets, Prompt, SessionSummary, Stats, Tab, Usage } from '../types'
 import {
   accountLines,
   accountOf,
   contextLine,
   describe,
+  diffBody,
   FAILED_FILTER,
   fmtDur,
   fmtNum,
+  gitPath,
   gitStatusOf,
+  historyEntryOf,
   limitLabel,
   matches,
   mcpRows,
@@ -18,6 +21,7 @@ import {
   rel,
   sessionMarkdown,
   syncModeOf,
+  untrackedDiff,
 } from './format'
 import { emojiOf, iconFor, svgOf } from './icons'
 import type { IconKey } from './icons'
@@ -47,6 +51,10 @@ const fornixSearch = atom({ plugin: 'status-panel', key: 'fornixSearch' } as con
 const account = atom({ plugin: 'status-panel', key: 'account' } as const, null)
 const usage = atom({ plugin: 'status-panel', key: 'usage' } as const, null)
 const git = atom({ plugin: 'status-panel', key: 'git' } as const, null)
+const waiting = atom({ plugin: 'status-panel', key: 'waiting' } as const, null)
+const gitDiffs = atom({ plugin: 'status-panel', key: 'gitDiffs' } as const, {})
+const contextParts = atom({ plugin: 'status-panel', key: 'contextParts' } as const, null)
+const history = atom({ plugin: 'status-panel', key: 'history' } as const, [])
 
 const TINT = { running: 'warning', done: 'success', error: 'error' } as const
 const BADGE = { running: '● RUNNING', done: '✓ DONE', error: '✕ FAILED' } as const
@@ -58,6 +66,16 @@ const GIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'Bash'])
 // ponytail: one fixed threshold; make it a userConfig option if a minute is wrong for someone
 const LONG_TURN_MS = 60_000
 const CONTEXT_WARN = 80 // percent of the window from which the meter turns red and offers Compact
+const WAIT_NOTIFY_MS = 30_000 // how long the session waits on the person before a notification says so
+const LIMIT_ALERTS = [95, 80] as const // percent of a plan limit at which one notification goes out, each once per window
+const HISTORY_KEEP = 20 // past sessions the History tab keeps, across folders
+const WAIT_NOTE: Record<string, string> = {
+  'permission prompt': 'Claude needs your approval to go on',
+  'input needed': 'Claude is waiting for your answer',
+  'dialog open': 'Claude has a dialog open for you',
+}
+// accounts billed per token, where the cost estimate means something; a subscription's usage costs nothing extra
+const PAYG = new Set(['api_key', 'api_key_helper', 'third_party'])
 
 // CLI mascot: the render hook says whether the text mascot is on screen and whether to dance; a timer steps the beat.
 let isTextMascotShown = false
@@ -221,17 +239,76 @@ const checkGit = ($: EngineInterface): Promise<void> => {
     while (isGitStale) {
       isGitStale = false
       const r = await $.process.run(['git', 'status', '--porcelain=v1', '-b'], { timeoutMs: 10_000 }).catch(() => undefined)
-      await update($, git, () => (r?.exitCode === 0 ? gitStatusOf(r.stdout) : null))
+      const found = r?.exitCode === 0 ? gitStatusOf(r.stdout) : null
+      await update($, git, () => found)
+      // an open diff follows the file: re-read while it is still listed
+      const open = new Set((await read($, pinned)).filter(id => id.startsWith('git-diff:')).map(id => id.slice(9)))
+      for (const f of found?.files ?? []) if (open.has(f.path)) await loadDiff($, f)
     }
   })().finally(() => (gitRun = undefined)))
 }
 
-const usageOf = (context: { tokens?: number; window: number; percent?: number }, limits: Usage['limits']): Usage => ({
+/** One changed file's diff against HEAD; a new, untracked file shows every line added. */
+async function loadDiff($: EngineInterface, f: { code: string; path: string }): Promise<void> {
+  const path = gitPath(f.path)
+  let text: string
+  if (f.code === '??') {
+    text = await $.fs.read(path).then(t => untrackedDiff(String(t)), () => '(a new folder, or a file that cannot be read)')
+  } else {
+    const r = await $.process
+      .run(['git', 'diff', 'HEAD', '--', path], { timeoutMs: 10_000 })
+      .catch(err => ({ exitCode: 1, stdout: '', stderr: errText(err) }))
+    text = r.exitCode !== 0 ? r.stderr.trim() || `git diff exited ${r.exitCode}` : diffBody(r.stdout) || '(no text changes: a mode change or a binary file)'
+  }
+  await update($, gitDiffs, d => ({ ...d, [f.path]: text }))
+}
+
+const usageOf = (
+  context: { tokens?: number; window: number; percent?: number },
+  limits: Usage['limits'],
+  cost?: { usd: number; hasUnknownPrice?: true },
+): Usage => ({
   tokens: context.tokens,
   window: context.window,
   percent: context.percent,
   limits: limits.map(l => ({ kind: l.kind, percentUsed: l.percentUsed, resetsAt: l.resetsAt })),
+  cost: cost && { usd: cost.usd, hasUnknownPrice: cost.hasUnknownPrice },
 })
+
+/** "resets in 2h 30m", from a limit's ISO reset time; '' without one. */
+const resetsIn = (resetsAt: string | undefined, now: number) =>
+  resetsAt && Number.isFinite(Date.parse(resetsAt)) ? `resets in ${fmtDur(Math.max(0, Date.parse(resetsAt) - now))}` : ''
+
+// ponytail: alert levels live in the module, so a plugin reload can repeat one alert; $.state if that annoys
+const limitAlerted = new Map<string, number>()
+let waitTimer: ReturnType<EngineInterface['clock']['after']> | undefined
+
+/** Save this session to the History tab: a light entry in the shared list, its Markdown report beside it. */
+async function saveHistory($: EngineInterface): Promise<void> {
+  const [id, cwd, ps, sm, st, all, u, g, at] = await Promise.all([
+    $.session.id(),
+    $.session.cwd(),
+    read($, prompts),
+    read($, summary),
+    read($, stats),
+    read($, calls),
+    read($, usage),
+    read($, git),
+    $.clock.now(),
+  ])
+  if (!ps.length) return
+  const where = cwd.replace(/^\/(Users|home)\/[^/]+/, '~')
+  const model = await $.session.model()
+  const report = sessionMarkdown({ where, model, summary: sm, stats: st, prompts: ps, calls: all, usage: u, git: g, now: at }).slice(0, 20_000)
+  // read the stored list, not the atom: another session in another window may have saved since
+  const saved = await $.store.get('history')
+  const was = Array.isArray(saved) ? (saved as HistoryEntry[]) : []
+  const list = [historyEntryOf({ id, cwd, prompts: ps, summary: sm, stats: st, now: at }), ...was.filter(x => x.id !== id)].slice(0, HISTORY_KEEP)
+  await $.store.set(`report:${id}`, report)
+  await $.store.set('history', list)
+  for (const old of was) if (!list.some(x => x.id === old.id)) await $.store.delete(`report:${old.id}`)
+  await update($, history, () => list)
+}
 
 /** Re-read every fornix server: the configured ones and any whose tools were called. One check at a time. */
 let checking: Promise<void> | undefined
@@ -283,6 +360,7 @@ async function summarize($: EngineInterface): Promise<void> {
     await update($, summary, s => ({ ...s, isUpdating: false, error: String(err) })).catch(() => {})
   } finally {
     isSummarizing = false
+    void saveHistory($).catch(() => {}) // after each summary, so the History entry carries the newest one
   }
 }
 
@@ -312,7 +390,7 @@ export const register: Register = on => {
     void checkGit($)
     void $.session
       .usage()
-      .then(u => update($, usage, () => usageOf(u.context, u.rateLimits)))
+      .then(u => update($, usage, () => usageOf(u.context, u.rateLimits, u.cost)))
       .catch(() => {})
 
     return next(e)
@@ -424,7 +502,34 @@ export const register: Register = on => {
 
   // the context window's fill and the plan's rate limits, as the status line has them
   on('session.measure', async ($, e, next) => {
-    if (e.changed.includes('context') || e.changed.includes('rateLimits')) await update($, usage, () => usageOf(e.context, e.rateLimits))
+    await update($, usage, () => usageOf(e.context, e.rateLimits, e.cost))
+    // a plan limit passing 80%, then 95%: one notification each; a reset window drops back and can alert again
+    const now = await $.clock.now()
+    for (const l of e.rateLimits) {
+      const level = LIMIT_ALERTS.find(t => l.percentUsed >= t) ?? 0
+      if (level > (limitAlerted.get(l.kind) ?? 0)) {
+        const text = [`${limitLabel(l.kind)}: ${l.percentUsed}% used`, resetsIn(l.resetsAt, now)].filter(Boolean).join(' · ')
+        void $.ui.notify(text, { title: 'Claude', key: `limit-${l.kind}` }).catch(() => {})
+      }
+      limitAlerted.set(l.kind, level)
+    }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // the session waiting on the person: the header says on what, and a notification follows if it waits a while
+  on('session.state', async ($, e, next) => {
+    const now = e.status === 'waiting' ? (e.waitingFor ?? 'input needed') : null
+    if (now !== (await read($, waiting))) {
+      await update($, waiting, () => now)
+      waitTimer?.cancel()
+      waitTimer = undefined
+      if (now) {
+        waitTimer = $.clock.after(WAIT_NOTIFY_MS, () => {
+          void $.ui.notify(WAIT_NOTE[now] ?? `Claude is waiting: ${now}`, { title: 'Claude', key: 'waiting' }).catch(() => {})
+        })
+      } else void $.ui.cancelNotify('waiting').catch(() => {})
+    }
 
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -474,6 +579,11 @@ export const register: Register = on => {
     const acct = await read($, account)
     const use = await read($, usage)
     const repo = await read($, git)
+    const wait = await read($, waiting)
+    const diffs = await read($, gitDiffs)
+    const parts = await read($, contextParts)
+    const past = await read($, history)
+    const sessionId = await $.session.id().catch(() => '') // only to leave this session out of History
     await read($, mascotRev) // redraw when a mascot is uploaded or reset
     const pet = custom ?? DEFAULT_MASCOT // undefined: no mascot until one is picked
     const lim = await read($, limit)
@@ -492,8 +602,9 @@ export const register: Register = on => {
       await update($, limit, () => 1)
     }
     isTextMascotShown = isCli && pet !== undefined
-    isDancing = isBusy
-    const step = isCli && isBusy ? await read($, beat) : 0 // read only here, so the desktop never redraws per beat
+    const isActive = isBusy && !wait // waiting on the person is no work: the mascot rests
+    isDancing = isActive
+    const step = isCli && isActive ? await read($, beat) : 0 // read only here, so the desktop never redraws per beat
     const toggle = (id: string) => update($, pinned, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
     const byRead = st.byRead ?? {}
     const byWrite = st.byWrite ?? {}
@@ -503,7 +614,7 @@ export const register: Register = on => {
       Svg ? <Svg source={svgOf(k)} alt={k} width={size} height={size} /> : <Text>{emojiOf(k)}</Text>
 
     /** One row per file or tool, most first, each with a bar scaled to the largest count. */
-    const counts = (id: string, rows: { name: string; n: number; extra?: JSX.Element }[], most = Infinity) => {
+    const counts = (id: string, rows: { name: string; n: number; extra?: JSX.Element }[], most = Infinity, fmt = (n: number) => `×${n}`) => {
       const sorted = [...rows].sort((a, b) => b.n - a.n).slice(0, most)
       const max = sorted[0]?.n ?? 1
       if (!sorted.length) return <Text dimColor>nothing yet</Text>
@@ -513,13 +624,22 @@ export const register: Register = on => {
           <Box flexDirection="row" gap={1} flexShrink={0}>
             {x.extra}
             <Text color="suggestion">{'▇'.repeat(Math.max(1, Math.round((x.n / max) * 8)))}</Text>
-            <Text bold>×{x.n}</Text>
+            <Text bold>{fmt(x.n)}</Text>
           </Box>
         </Box>
       ))
     }
-    /** A card counting files read, files written or tool calls; its title opens the list of each and how often. */
-    const countCard = (id: string, k: IconKey, title: string, n: number, rows: { name: string; n: number; extra?: JSX.Element }[]) => {
+    /** A card counting files read, files written or tool calls; its title opens the list of each and how often.
+     *  `aside` sits beside the count; `body` rows show whether or not the list is open. */
+    const countCard = (
+      id: string,
+      k: IconKey,
+      title: string,
+      n: number,
+      rows: { name: string; n: number; extra?: JSX.Element }[],
+      aside?: JSX.Element,
+      body?: (JSX.Element | false)[],
+    ) => {
       const isOpen = pins.includes(id)
       return (
         <Box key={`${id}-card`} flexDirection="column" borderStyle="round" borderColor={isOpen ? 'suggestion' : undefined} borderDimColor={!isOpen} paddingX={1}>
@@ -530,8 +650,12 @@ export const register: Register = on => {
                 {`${title} ${isOpen ? '▾' : '▸'}`}
               </Button>
             </Box>
-            <Text bold>{n}</Text>
+            <Box flexDirection="row" gap={1} flexShrink={0}>
+              {aside}
+              <Text bold>{n}</Text>
+            </Box>
           </Box>
+          {body && <Box flexDirection="column" marginTop={1}>{body}</Box>}
           {isOpen && (
             <Box flexDirection="column" marginTop={1}>
               {counts(id, rows)}
@@ -595,7 +719,14 @@ export const register: Register = on => {
     const emptyNote =
       list.length === 0 ? "Waiting for the agent's first tool call…" : shown.length === 0 ? `No tasks match “${q.trim()}”.` : ''
 
-    const setTab = (t: Tab) => update($, tab, () => t)
+    const setTab = async (t: Tab) => {
+      if (t === 'history') {
+        // the stored list: sessions in other windows save to it too
+        const saved = await $.store.get('history')
+        await update($, history, () => (Array.isArray(saved) ? (saved as HistoryEntry[]) : []))
+      }
+      await update($, tab, () => t)
+    }
     const tabButton = (t: Tab, label: string) => (
       <Button key={`tab-${t}`} label={label} variant={view === t ? 'primary' : 'secondary'} onPress={() => setTab(t)} />
     )
@@ -606,6 +737,7 @@ export const register: Register = on => {
         {tabButton('stats', 'Statistics')}
         {tabButton('activity', 'Activity')}
         {tabButton('fornix', servers.some(sv => sv.state === 'down') ? 'Fornix ✕' : servers.length > 1 ? `Fornix (${servers.length})` : 'Fornix')}
+        {tabButton('history', 'History')}
       </Box>
     )
 
@@ -652,15 +784,40 @@ export const register: Register = on => {
       await update($, limit, () => promptList.length + 1)
       await setTab('activity')
     }
-    // the whole session as Markdown on the clipboard; a surface with no clipboard gets a file in the home folder
-    const copyReport = async () => {
-      const [ps, sm2, all, st2, u, g, at] = await Promise.all([read($, prompts), read($, summary), read($, calls), read($, stats), read($, usage), read($, git), $.clock.now()])
-      const text = sessionMarkdown({ where: home, model, summary: sm2, stats: st2, prompts: ps, calls: all, usage: u, git: g, now: at })
+    // a report as Markdown on the clipboard; a surface with no clipboard gets a file in the home folder
+    const copyText = async (text: string, at: number) => {
       const copied = await $.ui.copy({ text, surface: e.surface }).catch(err => ({ isCopied: false as const, reason: errText(err) }))
       if (copied.isCopied) return void $.ui.toast('Session report copied as Markdown')
       const file = `${(await $.env.get('HOME')) ?? cwd}/claude-session-${new Date(at).toISOString().slice(0, 16).replace(/[:T]/g, '-')}.md`
       const saved = await $.fs.write(file, text).then(() => true, () => false)
       void $.ui.toast(saved ? `No clipboard here: saved the report to ${file.replace(/^\/(Users|home)\/[^/]+/, '~')}` : 'Could not copy or save the report')
+    }
+    const copyReport = async () => {
+      const [ps, sm2, all, st2, u, g, at] = await Promise.all([read($, prompts), read($, summary), read($, calls), read($, stats), read($, usage), read($, git), $.clock.now()])
+      await copyText(sessionMarkdown({ where: home, model, summary: sm2, stats: st2, prompts: ps, calls: all, usage: u, git: g, now: at }), at)
+    }
+    const copyPast = async (entry: HistoryEntry) => {
+      const text = await $.store.get(`report:${entry.id}`)
+      if (typeof text !== 'string') return void $.ui.toast('That session’s report was not kept')
+      await copyText(text, entry.updatedAt)
+    }
+    // a changed file's diff, read fresh each time it opens
+    const openDiff = async (f: { code: string; path: string }) => {
+      const id = `git-diff:${f.path}`
+      if (!pins.includes(id)) await loadDiff($, f)
+      await toggle(id)
+    }
+    // the context window by category, counted each time the meter opens
+    const openContext = async () => {
+      if (!pins.includes('context-parts')) {
+        await update($, contextParts, () => null)
+        void $.session
+          .usage({ breakdown: 'summary' })
+          .then(u => (u.context.breakdown?.categories ?? []).filter(c => !c.isDeferred && c.tokens > 0 && c.id !== 'free_space'))
+          .catch(() => [])
+          .then(rows => update($, contextParts, () => rows.map(c => ({ name: c.name, tokens: c.tokens }))))
+      }
+      await toggle('context-parts')
     }
     const resetMascot = async () => {
       await $.store.delete('mascot')
@@ -723,10 +880,10 @@ export const register: Register = on => {
       </Box>
     )
 
-    const net = st.adds - st.dels
     const ctxCells = Math.min(10, Math.round((use?.percent ?? 0) / 10))
     const ctxTint = (use?.percent ?? 0) >= CONTEXT_WARN ? 'error' : (use?.percent ?? 0) >= 60 ? 'warning' : 'success'
     const isGitOpen = pins.includes('git-files')
+    const isContextOpen = pins.includes('context-parts')
     const changed = repo?.files.filter(f => f.code !== '??').length ?? 0
     const untracked = (repo?.files.length ?? 0) - changed
     const statsView = (
@@ -746,20 +903,17 @@ export const register: Register = on => {
               </Text>
             ),
           })),
+          <Text key="lines">
+            <Text color="success">+{st.adds}</Text> <Text color="error">−{st.dels}</Text>
+          </Text>,
         )}
-        {countCard('stats-tools', 'activity', 'TOOL CALLS', st.calls, toolRows)}
-        {card('stats-changes', 'write', 'CHANGES', [
-          row('Lines added', <Text bold color="success">+{st.adds}</Text>),
-          row('Lines removed', <Text bold color="error">−{st.dels}</Text>),
-          row('Net', <Text bold color={net > 0 ? 'success' : net < 0 ? 'error' : undefined}>{net > 0 ? `+${net}` : net < 0 ? `−${-net}` : '0'}</Text>),
-        ])}
-        {card('stats-calls', 'tool', 'TOOLS', [
+        {countCard('stats-tools', 'activity', 'TOOL CALLS', st.calls, toolRows, undefined, [
           row(
             'Failed',
             st.failed ? (
               <Button key="stats-failed" plain onPress={showFailed}>
                 <Text bold color="error">
-                  {st.failed} of {st.calls} ({Math.round((st.failed / st.calls) * 100)}%)
+                  {st.failed} ({Math.round((st.failed / st.calls) * 100)}%)
                 </Text>
                 <Text dimColor> ↗</Text>
               </Button>
@@ -767,13 +921,8 @@ export const register: Register = on => {
               '0'
             ),
           ),
-          row('Total time', st.calls ? fmtDur(st.ms) : '—'),
-          row('Average per call', st.calls ? fmtDur(st.ms / st.calls) : '—'),
+          row('Total time', st.calls ? `${fmtDur(st.ms)} · ${fmtDur(st.ms / st.calls)} each` : '—'),
           row('Run by subagents', String(st.subagent)),
-          <Box key="most" flexDirection="column" marginTop={1}>
-            <Text dimColor>Most used</Text>
-            {counts('most', toolRows, 3)}
-          </Box>,
           (st.slowest ?? []).length > 0 && (
             <Box key="slowest" flexDirection="column" marginTop={1}>
               <Text dimColor>Slowest</Text>
@@ -788,8 +937,7 @@ export const register: Register = on => {
         ])}
         {card('stats-session', 'terminal', 'SESSION', [
           row('Prompts', String(turns)),
-          row('Tokens in', fmtNum(st.tokensIn)),
-          row('Tokens out', fmtNum(st.tokensOut)),
+          row('Tokens', `${fmtNum(st.tokensIn)} in · ${fmtNum(st.tokensOut)} out`),
           row('Session age', st.startedAt ? fmtDur(now - st.startedAt) : '—'),
         ])}
       </Box>
@@ -1017,6 +1165,56 @@ export const register: Register = on => {
       </Box>
     )
 
+    const pastHere = past.filter(x => x.cwd === cwd && x.id !== sessionId)
+    const historyView = (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="row" gap={1} alignItems="center">
+          {icon('summary')}
+          <Text bold>HISTORY</Text>
+          <Text dimColor>
+            {pastHere.length} earlier session{pastHere.length === 1 ? '' : 's'} in this folder
+          </Text>
+        </Box>
+        {pastHere.length === 0 && (
+          <Box borderStyle="round" borderDimColor paddingX={1}>
+            <Text dimColor italic>
+              Each session is kept here after its first summary, the newest {HISTORY_KEEP} across folders.
+            </Text>
+          </Box>
+        )}
+        {pastHere.map(entry => {
+          const id = `history-${entry.id}`
+          const isOpen = pins.includes(id)
+          return (
+            <Box key={`${id}-card`} flexDirection="column" borderStyle="round" borderDimColor={!isOpen} borderColor={isOpen ? 'suggestion' : undefined} paddingX={1}>
+              <Box flexDirection="row" gap={1} alignItems="center">
+                <Button key={id} plain onPress={() => toggle(id)}>
+                  <Text bold wrap="truncate-end">
+                    {entry.headline || entry.firstPrompt || 'A session'}
+                  </Text>
+                  <Text dimColor> {isOpen ? '▾' : '▸'}</Text>
+                </Button>
+                <Box flexGrow={1} />
+                <Button key={`${id}-copy`} plain onPress={() => copyPast(entry)}>
+                  <Text color="suggestion">⧉ Copy</Text>
+                </Button>
+              </Box>
+              <Text dimColor wrap="truncate-end">
+                {fmtDur(Math.max(0, now - entry.updatedAt))} ago · {entry.prompts} prompt{entry.prompts === 1 ? '' : 's'} · {entry.calls} tool calls
+                {entry.failed ? ` (${entry.failed} failed)` : ''} · {entry.files} files +{entry.adds} −{entry.dels}
+              </Text>
+              {isOpen && (
+                <Box flexDirection="column" marginTop={1}>
+                  {entry.firstPrompt !== '' && <Text dimColor>First prompt: “{entry.firstPrompt}”</Text>}
+                  {entry.summary ? <Markdown text={entry.summary} /> : <Text dimColor italic>No summary was written.</Text>}
+                </Box>
+              )}
+            </Box>
+          )
+        })}
+      </Box>
+    )
+
     return (
       <Box flexDirection="column" gap={1}>
         <Box
@@ -1029,8 +1227,8 @@ export const register: Register = on => {
           <Box key="mascot" flexDirection="column" flexShrink={0}>
             {!pet ? null : Svg ? (
               <Svg
-                source={mascot(isBusy, pet)}
-                alt={isBusy ? 'Your mascot dancing while Claude works' : 'Your mascot, idle'}
+                source={mascot(isActive, pet)}
+                alt={isActive ? 'Your mascot dancing while Claude works' : 'Your mascot, idle'}
                 width={pet.width}
                 height={pet.height}
               />
@@ -1048,19 +1246,41 @@ export const register: Register = on => {
             <Text bold color="claude">
               Claude
             </Text>
-            {isBusy ? <Text color="claude">♪ working…</Text> : <Text dimColor>idle · waiting for you</Text>}
+            {wait ? (
+              <Text color="warning" bold>
+                ⏸ waiting on you · {wait}
+              </Text>
+            ) : isBusy ? (
+              <Text color="claude">♪ working…</Text>
+            ) : (
+              <Text dimColor>idle · waiting for you</Text>
+            )}
             <Text dimColor>{model}</Text>
             {use && (
               <Box key="context" flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-                <Text color={ctxTint}>
-                  {'█'.repeat(ctxCells)}
-                  <Text dimColor>{'░'.repeat(10 - ctxCells)}</Text>
-                </Text>
-                <Text color={ctxTint}>{contextLine(use)}</Text>
+                <Button key="context-toggle" plain onPress={openContext}>
+                  <Text color={ctxTint}>
+                    {'█'.repeat(ctxCells)}
+                    <Text dimColor>{'░'.repeat(10 - ctxCells)}</Text>
+                  </Text>
+                  <Text color={ctxTint}> {contextLine(use)}</Text>
+                  <Text dimColor> {isContextOpen ? '▾' : '▸'}</Text>
+                </Button>
                 {(use.percent ?? 0) >= CONTEXT_WARN && !isBusy && (
                   <Button key="compact" plain onPress={compactNow}>
                     <Text color="suggestion">Compact</Text>
                   </Button>
+                )}
+              </Box>
+            )}
+            {isContextOpen && (
+              <Box key="context-parts" flexDirection="column">
+                {parts === null ? (
+                  <Text dimColor italic>
+                    counting…
+                  </Text>
+                ) : (
+                  counts('ctx', parts.map(c => ({ name: c.name, n: c.tokens })), Infinity, fmtNum)
                 )}
               </Box>
             )}
@@ -1110,12 +1330,26 @@ export const register: Register = on => {
             </Box>
           )}
           {repo && isGitOpen &&
-            repo.files.slice(0, 20).map(f => (
-              <Box key={`git-${f.path}`} flexDirection="row" gap={1}>
-                <Text color={f.code === '??' ? 'warning' : f.code.includes('D') ? 'error' : 'success'}>{f.code.replace(/ /g, '·')}</Text>
-                <Text wrap="truncate-start">{f.path}</Text>
-              </Box>
-            ))}
+            repo.files.slice(0, 20).map(f => {
+              const isDiffOpen = pins.includes(`git-diff:${f.path}`)
+              const diff = diffs[f.path]
+              return (
+                <Box key={`git-${f.path}`} flexDirection="column">
+                  <Button key={`git-file-${f.path}`} plain onPress={() => openDiff(f)}>
+                    <Text color={f.code === '??' ? 'warning' : f.code.includes('D') ? 'error' : 'success'}>{f.code.replace(/ /g, '·')}</Text>
+                    <Text wrap="truncate-start"> {f.path}</Text>
+                    <Text dimColor> {isDiffOpen ? '▾' : '▸'}</Text>
+                  </Button>
+                  {isDiffOpen && (
+                    <Code
+                      source={diff ?? 'loading…'}
+                      format={diff?.startsWith('@@') ? 'diff' : undefined}
+                      path={gitPath(f.path)}
+                    />
+                  )}
+                </Box>
+              )
+            })}
           {repo && isGitOpen && repo.files.length > 20 && <Text dimColor>… {repo.files.length - 20} more</Text>}
         </Box>
 
@@ -1139,6 +1373,13 @@ export const register: Register = on => {
                 <Text dimColor>Plan </Text>
                 {accountLines(acct).plan}
               </Text>
+              {PAYG.has(acct.method) && use?.cost && (
+                <Text>
+                  <Text dimColor>Cost so far </Text>
+                  <Text bold>~${use.cost.usd.toFixed(2)}</Text>
+                  <Text dimColor> estimate{use.cost.hasUnknownPrice ? ', a model priced at another’s rates' : ''}</Text>
+                </Text>
+              )}
               {use?.limits.map(l => (
                 <Box key={`limit-${l.kind}`} flexDirection="row" justifyContent="space-between" gap={2}>
                   <Text dimColor>{limitLabel(l.kind)}</Text>
@@ -1146,9 +1387,7 @@ export const register: Register = on => {
                     <Text bold color={l.percentUsed >= CONTEXT_WARN ? 'error' : l.percentUsed >= 60 ? 'warning' : undefined}>
                       {l.percentUsed}% used
                     </Text>
-                    {l.resetsAt && Number.isFinite(Date.parse(l.resetsAt)) ? (
-                      <Text dimColor> · resets in {fmtDur(Math.max(0, Date.parse(l.resetsAt) - now))}</Text>
-                    ) : null}
+                    {resetsIn(l.resetsAt, now) ? <Text dimColor> · {resetsIn(l.resetsAt, now)}</Text> : null}
                   </Text>
                 </Box>
               ))}
@@ -1162,7 +1401,7 @@ export const register: Register = on => {
 
         {tabBar}
 
-        {view === 'fornix' ? fornixView : view === 'stats' ? statsView : view === 'activity' ? activityView : summaryView}
+        {view === 'fornix' ? fornixView : view === 'stats' ? statsView : view === 'activity' ? activityView : view === 'history' ? historyView : summaryView}
       </Box>
     )
   })

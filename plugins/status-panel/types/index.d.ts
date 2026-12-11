@@ -74,6 +74,26 @@ export type Usage = {
   percent?: number
   /** `five_hour`, `seven_day` or `spend_limit`, each with how much is used; empty off a subscription. */
   limits: { kind: string; percentUsed: number; resetsAt?: string }[]
+  /** What the session has cost so far, an estimate priced locally (`/cost`); absent where the host keeps no ledger. */
+  cost?: { usd: number; hasUnknownPrice?: boolean }
+}
+
+/** One past session in the History tab, saved after each summary; its Markdown report is kept under `report:<id>`. */
+export type HistoryEntry = {
+  id: string
+  cwd: string
+  startedAt: number
+  updatedAt: number
+  prompts: number
+  firstPrompt: string
+  /** The summary's first line, Markdown stripped; the whole summary in `summary`. */
+  headline: string
+  summary: string
+  calls: number
+  failed: number
+  adds: number
+  dels: number
+  files: number
 }
 
 /** `git status --porcelain=v1 -b` of the working directory; null when it is not a repo. */
@@ -126,7 +146,7 @@ export type Account = {
   checkedAt: number
 }
 
-export type Tab = 'summary' | 'stats' | 'activity' | 'fornix'
+export type Tab = 'summary' | 'stats' | 'activity' | 'fornix' | 'history'
 
 declare module 'claude-code' {
   interface PluginState {
@@ -149,6 +169,13 @@ declare module 'claude-code' {
       account: Account | null
       usage: Usage | null
       git: GitStatus | null
+      /** What the session waits on (`permission prompt`, `input needed`…), null while it is not waiting. */
+      waiting: string | null
+      /** Each opened git file's diff against HEAD, by its porcelain path. */
+      gitDiffs: Record<string, string>
+      /** The context window by category, as /context lists it; null until the meter is opened. */
+      contextParts: { name: string; tokens: number }[] | null
+      history: HistoryEntry[]
     }
   }
 }
